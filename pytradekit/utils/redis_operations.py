@@ -395,14 +395,19 @@ class RedisOperations:
             self.logger.exception(f"Failed to set depth_order_theoretical for {key}: {e}")
             raise DependencyException(f"Failed to set depth_order_theoretical for {key}") from e
 
-    def set_portfolios(self, value):
+    def set_portfolios(self, value, *, snapshot=None):
         """Store the supplied market data and publish the update."""
+        stored = value if snapshot is None else snapshot
+        if (not isinstance(value, Mapping) or not isinstance(stored, Mapping)
+                or not set(value).issubset(stored)):
+            raise DataTypeException("Signal symbols require a matching market snapshot")
         key = f"{RedisFields.portfolios.name}"
         lock = self.get_lock_for_resource(key)
         try:
+            payload = json.dumps(value, cls=_DecimalEncoder, allow_nan=False)
             with lock:
-                self._merge_portfolios_snapshot(value)
-                self.client.publish(key, json.dumps(value, cls=_DecimalEncoder))
+                self._merge_portfolios_snapshot(stored)
+                self.client.publish(key, payload)
         except Exception as e:
             self.logger.exception(f"Failed to set portfolios for {key}: {e}")
             raise DependencyException(f"Failed to set portfolios for {key}") from e
