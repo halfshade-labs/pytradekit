@@ -1,7 +1,7 @@
 import asyncio
 from copy import deepcopy
 from decimal import Decimal
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlencode
 import ssl
 import time
@@ -124,6 +124,7 @@ class BinanceClient:
 
     def request(self, method, url, params=None, use_sign=True):
         diagnostic_url = url.partition('?')[0] if use_sign else url
+        position_retry_id = None
         try:
             # A call must opt in explicitly; Session defaults cannot select
             # single-attempt transport for unsigned requests or writes.
@@ -132,7 +133,7 @@ class BinanceClient:
                 headers["X-MBX-APIKEY"] = self.api_key
 
             if method == "GET" and use_sign:
-                resp = self._request_signed_get(url, params)
+                resp, position_retry_id = self._request_signed_get(url, params)
             elif method == "GET":
                 resp = self.session.get(url, headers=headers, params=params, timeout=SYNC_HTTP_TIMEOUT)
             elif method == "POST":
@@ -143,6 +144,8 @@ class BinanceClient:
                 raise ExchangeException(f"Unsupported HTTP method: {method}")
 
             if resp.status_code in [418, 429]:
+                if position_retry_id is not None:
+                    self._log_position_clock_result(position_retry_id, 'http_rejected', resp.status_code)
                 retry_after = int(resp.headers.get("Retry-After", 1))
                 self.logger.info(f"Request rate limited: {resp.text}, retry after {retry_after}s")
                 time.sleep(retry_after)
@@ -150,6 +153,8 @@ class BinanceClient:
 
             # Check for non-2xx status codes
             if not resp.ok:
+                if position_retry_id is not None:
+                    self._log_position_clock_result(position_retry_id, 'http_rejected', resp.status_code)
                 error_msg = f"HTTP {resp.status_code} error for {method} {diagnostic_url}"
                 try:
                     error_body = resp.text[:500]  # Limit error message length
@@ -161,12 +166,17 @@ class BinanceClient:
             # Try to parse JSON response
             try:
                 result = resp.json()
-                return result
             except ValueError as json_err:
+                if position_retry_id is not None:
+                    self._log_position_clock_result(position_retry_id, 'invalid_json', resp.status_code)
                 error_msg = f"Failed to parse JSON response for {method} {diagnostic_url}, status: {resp.status_code}"
                 response_text = resp.text[:500]  # Limit error message length
                 self.logger.error(f"{error_msg}, response body: {response_text}")
                 raise ExchangeException(f"{error_msg}") from json_err
+            if position_retry_id is not None:
+                outcome = 'success' if resp.status_code == 200 and isinstance(result, list) else 'unexpected_response'
+                self._log_position_clock_result(position_retry_id, outcome, resp.status_code)
+            return result
         except ExchangeException:
             raise
         except Exception as e:
@@ -183,7 +193,7 @@ class BinanceClient:
 
     def _request_signed_get(
         self, url: str, params: Optional[Dict[str, Any]],
-    ) -> requests.Response:
+    ) -> Tuple[requests.Response, Optional[int]]:
         retry = _create_sync_retry()
         max_attempts = retry.total + 1
         original_params = deepcopy(params or {})
@@ -218,7 +228,7 @@ class BinanceClient:
                 response = self._consume_signed_get_response(response)
                 if attempt < max_attempts - 1 and self._is_position_clock_rejection(url, response):
                     return self._recover_position_query_clock(url, signed_params, response)
-                return response
+                return response, None
             retry = retry.increment(method='GET', response=response.raw)
             response.close()
             retry.sleep(response.raw)
@@ -249,7 +259,7 @@ class BinanceClient:
 
     def _recover_position_query_clock(
         self, url: str, params: Dict[str, Any], rejected: requests.Response,
-    ) -> requests.Response:
+    ) -> Tuple[requests.Response, Optional[int]]:
         started = time.monotonic_ns()
         try:
             with self.session.get(
@@ -258,22 +268,38 @@ class BinanceClient:
                 timeout=_POSITION_CLOCK_TIMEOUT, allow_redirects=False, stream=True,
             ) as clock:
                 if clock.status_code != 200:
-                    return rejected
+                    return rejected, None
                 sample = clock.json()
         except (requests.exceptions.RequestException, ValueError):
-            return rejected
+            return rejected, None
 
         rtt_ns = time.monotonic_ns() - started
         server_ms = sample.get('serverTime') if isinstance(sample, dict) else None
         if type(server_ms) is not int or not 10**12 <= server_ms < 10**13 or rtt_ns > _POSITION_CLOCK_MAX_RTT_NS:
-            return rejected
-        self.logger.warning('BN positionRisk retry after -1021: clock_rtt_ms=%d server_minus_local_ms=%d',
-                            rtt_ns // 1_000_000, server_ms - self.get_timestamp())
+            return rejected, None
+        self.logger.warning(
+            'BN positionRisk retry after -1021: clock_rtt_ms=%d server_minus_local_ms=%d retry_id=%d',
+            rtt_ns // 1_000_000, server_ms - self.get_timestamp(), started,
+        )
         # The server sample is from within the bounded round trip. Using it
         # directly avoids advancing the signed timestamp based on local skew.
         retry_params = {name: value for name, value in params.items() if name != 'signature'}
-        self._sign_parameters(retry_params, server_ms)
-        return self._consume_signed_get_response(self._send_signed_get(url, retry_params))
+        try:
+            self._sign_parameters(retry_params, server_ms)
+            response = self._consume_signed_get_response(self._send_signed_get(url, retry_params))
+        except Exception:
+            self._log_position_clock_result(started, 'no_reply', None)
+            raise
+        return response, started
+
+    def _log_position_clock_result(self, retry_id: int, outcome: str, status: Optional[int]) -> None:
+        try:
+            self.logger.warning(
+                'BN positionRisk retry result: retry_id=%d outcome=%s http_status=%s', retry_id, outcome, status,
+            )
+        except Exception:
+            # This diagnostic must not replace the original response or failure.
+            pass
 
     @staticmethod
     def _consume_signed_get_response(response: requests.Response) -> requests.Response:
