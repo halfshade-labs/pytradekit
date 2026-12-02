@@ -11,6 +11,10 @@ from pathlib import Path
 from pytradekit.utils.time_handler import get_monotonic_timestamp_ns
 
 
+class _UnsentAtClose(RuntimeError):
+    """The local shutdown fence preceded the first byte of this control."""
+
+
 class NativePublicMarket:
     def __init__(self, binary, sha256, header, on_delta, *, owner_completion_receipts=False, owner_retirement=False, live_accounting=False, admission_deltas=False, feed_views=False):
         if type(owner_completion_receipts) is not bool:
@@ -402,12 +406,18 @@ class NativePublicMarket:
         try:
             offset = 0
             while offset < len(data):
-                if self._failure is not None or self._closed or self._child.poll() is not None:
-                    raise RuntimeError(self._failure if self._failure is not None else "native child unavailable")
+                if self._failure is not None:
+                    raise RuntimeError(self._failure)
+                if self._closed and not offset:
+                    raise _UnsentAtClose("native child unavailable")
+                if self._closed or self._child.poll() is not None:
+                    raise RuntimeError("native child unavailable")
                 remaining = (deadline - get_monotonic_timestamp_ns()) / 1_000_000_000
                 if remaining <= 0:
                     raise TimeoutError(label + " pipe deadline")
                 if select.select([], [self._child.stdin], [], remaining)[1]:
+                    if self._closed or self._failure is not None:
+                        continue
                     try:
                         offset += os.write(self._child.stdin.fileno(), data[offset:])
                     except BlockingIOError:
@@ -515,6 +525,10 @@ class NativePublicMarket:
                 result = {}
             if get_monotonic_timestamp_ns() > deadline:
                 raise TimeoutError(label + " reply deadline")
+        except _UnsentAtClose as error:
+            if expected["kind"] != "feed_view":
+                self._fail(error)
+            result = {}
         except (TypeError, ValueError) as error:
             if error is local_error:
                 raise
@@ -707,6 +721,17 @@ class NativePublicMarket:
             return {}
         return result
 
+    def _close_control_pipe(self, child, timeout):
+        # The writer owns both the select target and the FD number through write.
+        if not self._write_lock.acquire(timeout=timeout):
+            return False
+        try:
+            if child.stdin:
+                child.stdin.close()
+            return True
+        finally:
+            self._write_lock.release()
+
     def close(self):
         if getattr(self, "_closed", False) and getattr(self, "_close_cleanup_complete", False):
             return
@@ -741,15 +766,23 @@ class NativePublicMarket:
                 raise original.with_traceback(original_traceback)
             return
         descriptors_closed = True
+        stdin_busy = False
+        grace = 7
+        grace_end = None
         try:
-            if child.stdin:
-                child.stdin.close()
+            if not self._close_control_pipe(child, 0):
+                # Closing stdin normally prompts a graceful exit. Charge the
+                # writer handoff to the same seven-second child grace period.
+                grace_end = get_monotonic_timestamp_ns() + 7_000_000_000
+                stdin_busy = not self._close_control_pipe(child, grace)
         except BaseException as error:
             descriptors_closed = False
             remember(error)
         reaped = False
         try:
-            child.wait(timeout=7)
+            if grace_end is not None:
+                grace = max(0, grace_end - get_monotonic_timestamp_ns()) / 1_000_000_000
+            child.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             pass
         except BaseException as error:
@@ -789,6 +822,15 @@ class NativePublicMarket:
                     remember(error)
                 else:
                     reaped = True
+        if stdin_busy:
+            # A stalled writer must not receive a recycled FD. If still held
+            # after the owned child cleanup, retain the FD for a subsequent close.
+            try:
+                if not self._close_control_pipe(child, 0):
+                    raise TimeoutError("native stdin close write-lock deadline")
+            except BaseException as error:
+                descriptors_closed = False
+                remember(error)
         # Preserve terminal bytes for the owned reader before closing its FD.
         # A stuck callback retains the original bounded join and is incomplete.
         reader = getattr(self, "_reader", None)
