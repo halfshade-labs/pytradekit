@@ -23,3 +23,8 @@ jobs:
 
       - name: Run tests
         run: pytest
+
+      - name: Run Rust wallet snapshot tests
+        run: |
+          rustup toolchain install 1.82.0 --profile minimal
+          cargo +1.82.0 test --locked --manifest-path rust/wallet-snapshot/Cargo.toml
