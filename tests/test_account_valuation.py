@@ -128,8 +128,12 @@ def test_legacy_json_emits_exact_numbers_and_inventory_excludes_perp(monkeypatch
     inventory = valuation.read_cash_inventory(snapshot, ("BN", "test"), NOW)
     assert inventory["BTC"]["quantity"] == Decimal("6")
     assert "USDT" not in inventory
+    assert valuation.read_cash_wallet_rows(snapshot, ("BN", "test"), NOW) == [
+        ("BTC", Decimal("3"), Decimal("100")),
+        ("BTC", Decimal("3"), Decimal("100")),
+    ]
     with pytest.raises(ValuationError):
-        valuation.read_cash_inventory(snapshot, ("BN", "test"), NOW + 600001)
+        valuation.read_cash_wallet_rows(snapshot, ("BN", "test"), NOW + 600001)
 
 
 @pytest.mark.parametrize("asset", ["币1", "ÉCOIN"])
