@@ -371,8 +371,8 @@ def serialize_balance_value(result):
     ) + "}"
 
 
-def read_cash_inventory(snapshot, scope, now_ms):
-    """Strict adapter for legacy read-only monitors; unknown is never empty."""
+def read_cash_wallet_rows(snapshot, scope, now_ms):
+    """Validate the whole snapshot and return ordered (asset, quantity, price) cash rows."""
     exchange, account_id = scope
     if (snapshot.get("schema_version") != SCHEMA_VERSION
             or snapshot.get("scope_version") != SCOPE_VERSION
@@ -387,7 +387,7 @@ def read_cash_inventory(snapshot, scope, now_ms):
     if (not isinstance(sources, list) or [s.get("wallet") for s in sources] != list(WALLETS[exchange])
             or any(s.get("status") != "complete" for s in sources)):
         raise ValuationError("incomplete account wallets")
-    result, seen = {}, set()
+    cash_rows, seen = [], set()
     for row in snapshot["rows"]:
         identity = (row["wallet"], asset_code(row["asset"]))
         if (identity in seen or row["wallet"] not in WALLETS[exchange]
@@ -402,6 +402,14 @@ def read_cash_inventory(snapshot, scope, now_ms):
             raise ValuationError("missing or stale wallet quote")
         if row["wallet"] == "usd_m":
             continue
-        item = result.setdefault(row["asset"], {"quantity": _ZERO, "price": decimal_value(quote["price"])})
-        item["quantity"] += decimal_value(row["quantity"])
+        cash_rows.append((row["asset"], decimal_value(row["quantity"]), decimal_value(quote["price"])))
+    return cash_rows
+
+
+def read_cash_inventory(snapshot, scope, now_ms):
+    """Aggregate a fully validated cash snapshot for read-only monitors."""
+    result = {}
+    for asset, quantity, price in read_cash_wallet_rows(snapshot, scope, now_ms):
+        item = result.setdefault(asset, {"quantity": _ZERO, "price": price})
+        item["quantity"] += quantity
     return result
