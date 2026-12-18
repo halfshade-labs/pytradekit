@@ -172,3 +172,15 @@ historical selector-oracle cases, sustained real-exchange operation, production
 capacity improvement, complete application/consumer integration, independent
 acceptance, exact-merge CI, or deployment approval. A component test cannot
 establish that historical production overflow has been fixed.
+
+### Optional Binance spot DNS recovery
+
+Only the configured runtime constructor `start_configured_with_spot_dns`
+enables this policy. The configured public spot address is preferred until
+two consecutive attempts fail before a subscription ACK. Recovery resolves
+only `stream.binance.com`, preserves port 443 or 9443 and the approved URI,
+and races up to four public WSS handshakes. DNS wait is bounded at 750 ms,
+each handshake at 1200 ms. Only the fastest verified connection subscribes.
+The matching ACK updates the in-memory preference across pool changes.
+No credentials, config writes, new quote permissions or fallback to plaintext.
+Normal generation, backoff, ingress and freshness checks continue to apply.

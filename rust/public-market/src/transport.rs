@@ -130,6 +130,12 @@ impl PublicSocket {
     pub fn connect(address: SocketAddr, uri: &str) -> Result<Self> {
         Self::connect_with(address,uri,None)
     }
+    pub(crate) fn connect_timed(address: SocketAddr, uri: &str, budget: std::time::Duration) -> Result<Self> {
+        Self::validate_endpoint(address, uri)?;
+        let request = uri.into_client_request().map_err(|error| error.to_string())?;
+        let wire = Wire::connect_timed(address, request, None, budget)?;
+        Ok(Self { wire, pending: None, messages: 0, bytes: 0 })
+    }
     /// Offline TLS fixtures can trust their ephemeral CA only on loopback.
     /// Certificate and hostname validation remain enabled.
     pub fn connect_loopback_with_ca(address: SocketAddr,uri: &str,ca_pem: &[u8])->Result<Self> {
