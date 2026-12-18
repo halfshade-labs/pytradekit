@@ -79,6 +79,15 @@ impl Wire {
         request: tungstenite::handshake::client::Request,
         connector: Option<tungstenite::Connector>,
     ) -> Result<Self> {
+        Self::connect_timed(address, request, connector, CONNECT_TIMEOUT)
+    }
+
+    pub(super) fn connect_timed(
+        address: SocketAddr,
+        request: tungstenite::handshake::client::Request,
+        connector: Option<tungstenite::Connector>,
+        budget: Duration,
+    ) -> Result<Self> {
         let scheme = request.uri().scheme_str();
         if !(scheme == Some("wss") || (scheme == Some("ws") && address.ip().is_loopback())) {
             return Err("unapproved websocket transport scheme".into());
@@ -86,7 +95,7 @@ impl Wire {
         if connector.is_some() && !address.ip().is_loopback() {
             return Err("custom websocket TLS requires loopback address".into());
         }
-        let deadline = checked_deadline(CONNECT_TIMEOUT).map_err(|error| error.to_string())?;
+        let deadline = checked_deadline(budget).map_err(|error| error.to_string())?;
         let timeout = remaining_time(deadline).map_err(|error| error.to_string())?;
         let stream = TcpStream::connect_timeout(&address, timeout).map_err(|error| error.to_string())?;
         let stream = DeadlineStream { stream, deadline, phase: IoPhase::Establishing };

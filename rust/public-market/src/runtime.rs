@@ -2,6 +2,8 @@
 //! The consumer must retire its selector/Engine on any runtime error.
 use crate::{Clock, Result, CAPACITY, MAX_SYMBOLS};
 pub mod handoff;
+mod spot_dns;
+pub use spot_dns::routable;
 use handoff::{Slot,Targets,Plan};
 use crate::transport::{PublicSocket, Reception, SpotInstruments, SpotQuote, SpotReception, SpotSocket, SpotVenue, TextDecode};
 use serde::{Deserialize,Serialize};
@@ -40,7 +42,7 @@ impl RotationPolicy {
     fn due(self,due:u64,now:u64)->bool{now>=due}
 }
 #[derive(Clone,Copy,Default)]
-struct LifecyclePolicy {recovery:RecoveryPolicy,rotation:RotationPolicy}
+struct LifecyclePolicy {spot_dns:bool,recovery:RecoveryPolicy,rotation:RotationPolicy}
 fn public_jitter(spread:u64)->Result<u64>{
     if spread==0{return Ok(0)}
     // Retry-only entropy, never on the quote path. Rejection sampling preserves
@@ -440,6 +442,7 @@ impl Control {
     }
 }
 pub struct Runtime {
+    spot_route: Option<Arc<spot_dns::Route>>,
     settings:Settings, workers:BTreeMap<String,Worker>, sender:SyncSender<Event>, receiver:Receiver<Event>,
     native_spot: SpotSubscriptions,
     native_spot_generation: Arc<AtomicU64>,
@@ -714,6 +717,13 @@ impl Runtime {
         Self::start_with_subscriptions(settings, LifecyclePolicy::default(), true, mode, probe, native_spot)
     }
 
+    /// Opt in to DNS recovery only for the configured Binance spot route.
+    pub fn start_configured_with_spot_dns(settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe) -> Result<Self> {
+        let mode = select_ingress_mode(std::env::var_os("CEA_NATIVE_INGRESS_COOPERATE").as_deref(), true)?;
+        let policy = LifecyclePolicy { spot_dns: true, ..LifecyclePolicy::default() };
+        Self::start_with_subscriptions(settings, policy, true, mode, probe, native_spot)
+    }
+
     fn start_with_ingress_mode(settings:Settings,lifecycle:LifecyclePolicy,configured:bool,ingress_mode:IngressMode)->Result<Self>{
         Self::start_with_modes(settings, lifecycle, configured, ingress_mode, SpotProbe::Off)
     }
@@ -762,7 +772,8 @@ impl Runtime {
         if matches!(spot_probe, SpotProbe::ReceiveStages) {
             control.spot_decode_failures = Some(Arc::new(AtomicU64::new(0)));
         }
-        let mut this=Self {settings,workers:BTreeMap::new(),sender,receiver,native_spot,native_spot_generation:Arc::new(AtomicU64::new(0)),failure:control.failure.clone(),origin:control.origin,next:0,generations:BTreeMap::new(),memberships,serials:BTreeMap::new(),supplied:0,retired:0,fixture_wall,anchored:false,received:Arc::new(AtomicU64::new(0)),retired_frames:0,queue_age:AgeStats::default(),source_age:AgeStats::default(),control,recv_total:Timing::default(),channel_wait:Timing::default(),lifecycle,retiring:BTreeMap::new(),pending_targets:None,ingress_mode,ingress_credits:if ingress_mode==IngressMode::V2{Some(IngressCredits::new())}else{None}};
+        let spot_route = if lifecycle.spot_dns { spot_dns::Route::new(&settings.spot).map(Arc::new) } else { None };
+        let mut this=Self {spot_route,settings,workers:BTreeMap::new(),sender,receiver,native_spot,native_spot_generation:Arc::new(AtomicU64::new(0)),failure:control.failure.clone(),origin:control.origin,next:0,generations:BTreeMap::new(),memberships,serials:BTreeMap::new(),supplied:0,retired:0,fixture_wall,anchored:false,received:Arc::new(AtomicU64::new(0)),retired_frames:0,queue_age:AgeStats::default(),source_age:AgeStats::default(),control,recv_total:Timing::default(),channel_wait:Timing::default(),lifecycle,retiring:BTreeMap::new(),pending_targets:None,ingress_mode,ingress_credits:if ingress_mode==IngressMode::V2{Some(IngressCredits::new())}else{None}};
         this.spawn(0,false,false)?;
         if this.settings.mode!="single" {this.spawn(1,false,false)?;}
         if configured{this.enable_handoff()?;}
@@ -792,6 +803,7 @@ impl Runtime {
         let mut initial = json!({"type":"route","route":route,"slot":slot,"spot":spot,"token":"pending","generation":1,"connected":false,"replacement":replacement,"applied":[]});
         if let Some(venue) = venue { initial["venue"] = json!(venue); }
         physical.lock().map_err(|_|"physical truth poisoned")?.insert(route.clone(), initial);
+        let spot_route = self.spot_route.clone().filter(|_| spot && venue.is_none());
         let recovery=self.lifecycle.recovery;
         let ingress=WorkerIngress{mode:self.ingress_mode,credits:self.ingress_credits.clone(),stop:worker_stop.clone()};
         let join=thread::Builder::new().name(route.clone()).spawn(move||{
@@ -830,6 +842,7 @@ impl Runtime {
                     }
                     ingress.offer_observed(&sender, &failure, &wake, event, observation)
                 };
+                let mut dialed = None;
                 let mut unqualified=0usize;
                 let attempt=(||->Result<()> {
                     let mut socket = if let (Some(venue), Some(subscription)) = (venue, &subscription) {
@@ -837,7 +850,13 @@ impl Runtime {
                         recovery.opened(origin.elapsed().as_millis() as u64);
                         WorkerSocket::Venue(socket)
                     } else {
-                        let mut socket = PublicSocket::connect(endpoint.address, &endpoint.uri)?;
+                        let mut socket = if let Some(route) = &spot_route {
+                            let (address, socket) = route.connect(&endpoint)?;
+                            dialed = Some(address);
+                            socket
+                        } else {
+                            PublicSocket::connect(endpoint.address, &endpoint.uri)?
+                        };
                         recovery.opened(origin.elapsed().as_millis() as u64);
                         socket.subscribe(generation, &symbols)?;
                         WorkerSocket::Binance(socket)
@@ -904,6 +923,9 @@ impl Runtime {
                             Reception::Idle=>continue,
                             Reception::Event(mut event)=>match event["type"].as_str() {
                                 Some("ack")=>{
+                                    if let (Some(route), Some(address)) = (&spot_route, dialed) {
+                                        route.acknowledged(address)?;
+                                    }
                                     ack=true;
                                     {let mut states=physical.lock().map_err(|_|"physical truth poisoned")?;let state=states.get_mut(&id).ok_or("retired physical owner")?;state["token"]=json!(token);state["generation"]=json!(generation);state["connected"]=json!(true);state["applied"]=json!(symbols);
                                         if let Some(mut observer) = spot_observer.as_ref().and_then(|observer| observer.lock().ok()) {
@@ -1616,7 +1638,7 @@ mod handoff_tests {
     pub(super) fn empty_runtime()->Runtime {
         let settings:Settings=serde_json::from_value(json!({"session":"handoff","mode":"single","perpetual":{"address":"127.0.0.1:1","uri":"ws://127.0.0.1:1"},"spot":{"address":"127.0.0.1:1","uri":"ws://127.0.0.1:1"},"perpetual_symbols":["ETHUSDT"],"spot_symbols":["ETHUSDT"]})).unwrap();
         let control=Control::default();let (sender,receiver)=mpsc::sync_channel(CAPACITY);
-        Runtime{settings,workers:BTreeMap::new(),sender,receiver,native_spot:BTreeMap::new(),native_spot_generation:Arc::new(AtomicU64::new(0)),failure:control.failure.clone(),origin:control.origin,next:0,generations:BTreeMap::new(),memberships:BTreeMap::from([("ETHUSDT".into(),1)]),serials:BTreeMap::new(),supplied:0,retired:0,fixture_wall:control.fixture_wall.clone(),anchored:false,received:Arc::new(AtomicU64::new(0)),retired_frames:0,queue_age:AgeStats::default(),source_age:AgeStats::default(),control,recv_total:Timing::default(),channel_wait:Timing::default(),lifecycle:LifecyclePolicy::default(),retiring:BTreeMap::new(),pending_targets:None,ingress_mode:IngressMode::Off,ingress_credits:None}
+        Runtime{spot_route:None,settings,workers:BTreeMap::new(),sender,receiver,native_spot:BTreeMap::new(),native_spot_generation:Arc::new(AtomicU64::new(0)),failure:control.failure.clone(),origin:control.origin,next:0,generations:BTreeMap::new(),memberships:BTreeMap::from([("ETHUSDT".into(),1)]),serials:BTreeMap::new(),supplied:0,retired:0,fixture_wall:control.fixture_wall.clone(),anchored:false,received:Arc::new(AtomicU64::new(0)),retired_frames:0,queue_age:AgeStats::default(),source_age:AgeStats::default(),control,recv_total:Timing::default(),channel_wait:Timing::default(),lifecycle:LifecyclePolicy::default(),retiring:BTreeMap::new(),pending_targets:None,ingress_mode:IngressMode::Off,ingress_credits:None}
     }
 
     #[test]
