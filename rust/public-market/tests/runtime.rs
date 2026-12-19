@@ -186,6 +186,15 @@ mod native_bn_decimal_string_tests {
         for (field,text) in ["b","a","B","A"].into_iter().zip(["100.00000000","101.00000000","2.00","3.00"]) {assert_eq!(original[field],text);}
         if role=="spot" {assert!(baseline["token"].as_str().is_some_and(|s|!s.is_empty()));assert_eq!(baseline["generation"],1);}
         else {assert_eq!(baseline["action"]["type"],"raw_captured");assert!(original["_ptk_connection_id"].as_str().is_some_and(|s|!s.is_empty()));assert_eq!(original["_ptk_connection_generation"],1);}
+        // Only the selected peer sends the baseline book. Its first quote
+        // does not imply that the other subscription has finished opening.
+        // Never race the release and shutdown against that second handshake.
+        while runtime.accounting()["acknowledged"] != 2 {
+            assert!(Instant::now() < deadline, "both subscriptions must be acknowledged");
+            for row in runtime.recv(Duration::from_millis(10)).unwrap() {
+                assert!(raw_payload(&row).is_none(), "unexpected book before release");
+            }
+        }
         let supplied=runtime.accounting()["supplied"].as_u64().unwrap();assert_eq!(supplied,1);
         fixture.release.store(true,Ordering::Release);let result=next_raw(&mut runtime,deadline);
         if let Ok(row)=&result {
