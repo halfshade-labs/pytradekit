@@ -49,6 +49,65 @@ fn real_tls_validates_ca_and_hostname_before_ack_and_quote(){
 }
 
 #[test]
+fn buffered_tls_delivers_ordered_burst_and_flushes_pong_before_another_read() {
+    use serde_json::{json, Value};
+    use std::{io::ErrorKind, thread, time::Instant};
+
+    let fixture = Fixture::new();
+    let identity = native_tls::Identity::from_pkcs12(
+        &fs::read(fixture.0.join("identity.p12")).unwrap(), "fixture-only",
+    ).unwrap();
+    let acceptor = native_tls::TlsAcceptor::new(identity).unwrap();
+    let ca = fs::read(fixture.0.join("ca.pem")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let limit = Instant::now() + Duration::from_secs(5);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < limit);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => panic!("TLS fixture accept failed: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut socket = tungstenite::accept(acceptor.accept(stream).unwrap()).unwrap();
+        let request: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(request["method"], "SUBSCRIBE");
+        socket.send(Message::Text(json!({"result": null, "id": request["id"]}).to_string().into())).unwrap();
+        for index in 1..=256 {
+            let quote = json!({"s":"BTCUSDT","u":index,"b":"100","B":"2","a":"101","A":"3"});
+            socket.send(Message::Text(quote.to_string().into())).unwrap();
+            if index == 127 {
+                socket.send(Message::Ping(b"ping".to_vec().into())).unwrap();
+                assert!(matches!(socket.read().unwrap(), Message::Pong(data) if &data[..] == b"ping"));
+            }
+        }
+        socket.close(None).unwrap();
+    });
+    let uri = format!("wss://localhost:{}/ws", address.port());
+    let mut client = PublicSocket::connect_loopback_with_ca(address, &uri, &ca).unwrap();
+    client.subscribe(7, &["BTCUSDT".into(), "ETHUSDT".into()]).unwrap();
+    assert_eq!(client.receive().unwrap()["type"], "ack");
+    for index in 1..=256 {
+        let frame = client.receive().unwrap();
+        assert_eq!(frame["type"], "raw");
+        assert_eq!(frame["payload"]["u"], index);
+        if index == 127 {
+            assert_eq!(client.receive().unwrap(), json!({"type":"ping","bytes":4}));
+        }
+    }
+    assert_eq!(client.receive().unwrap_err(), "physical connection closed");
+    server.join().unwrap();
+}
+
+#[test]
 fn foundation_tls_fragmented_quote_recovers_after_idle_and_quiet_read() {
     use ptk_public_market::transport::Reception;
     use std::{io::ErrorKind,sync::mpsc,thread,time::Instant};

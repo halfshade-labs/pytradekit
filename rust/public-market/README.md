@@ -214,6 +214,12 @@ probe timeout or send failure, and Worker covers other worker retries.
 Normal rotation, shutdown and spot traffic do not increment these counts.
 Counts describe the failed operation. They do not identify the root cause.
 
+The configured multi-symbol recovery sessions also use an 8 KiB read
+buffer per Binance perpetual WSS socket. Only established TLS reads can
+fill the buffer. Each read observes the absolute deadline, even when
+returning cached bytes. Writes go directly to the underlying stream.
+The buffer does not change message ordering, control frames or ACK rules.
+
 ### Direct perpetual delivery
 
 `Runtime::recv_native` returns a `Received::Perpetual` only for a checked

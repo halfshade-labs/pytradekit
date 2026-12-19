@@ -1,6 +1,6 @@
 //! Bounded WebSocket I/O shared by public-market protocol adapters.
 use crate::{Result, MAX_LINE};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 use tungstenite::protocol::WebSocketConfig;
@@ -8,6 +8,7 @@ use tungstenite::{client_tls_with_config, stream::MaybeTlsStream, Message, WebSo
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_millis(250);
+const TLS_READ_CAPACITY: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 enum IoPhase { Establishing, Established }
@@ -15,7 +16,7 @@ enum IoPhase { Establishing, Established }
 /// The owner resets one absolute deadline per operation, below TLS and framing.
 #[derive(Debug)]
 struct DeadlineStream {
-    stream: TcpStream,
+    stream: BufReader<TcpStream>,
     deadline: Instant,
     phase: IoPhase,
 }
@@ -32,18 +33,28 @@ impl DeadlineStream {
 }
 impl Read for DeadlineStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.stream.set_read_timeout(Some(self.remaining_timeout()?))?;
-        self.stream.read(buffer).map_err(|error| normalize_timeout(error, self.phase))
+        // Native TLS may request the record header and body separately.
+        // Check the absolute deadline even when the next bytes are in memory.
+        let remaining = self.remaining_timeout()?;
+        if self.stream.buffer().is_empty() {
+            self.stream.get_ref().set_read_timeout(Some(remaining))?;
+        }
+        let result = if matches!(self.phase, IoPhase::Establishing) || self.stream.capacity() == 0 {
+            self.stream.get_mut().read(buffer)
+        } else {
+            self.stream.read(buffer)
+        };
+        result.map_err(|error| normalize_timeout(error, self.phase))
     }
 }
 impl Write for DeadlineStream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining_timeout()?))?;
-        self.stream.write(buffer).map_err(|error| normalize_timeout(error, self.phase))
+        self.stream.get_ref().set_write_timeout(Some(self.remaining_timeout()?))?;
+        self.stream.get_mut().write(buffer).map_err(|error| normalize_timeout(error, self.phase))
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.set_write_timeout(Some(self.remaining_timeout()?))?;
-        self.stream.flush().map_err(|error| normalize_timeout(error, self.phase))
+        self.stream.get_ref().set_write_timeout(Some(self.remaining_timeout()?))?;
+        self.stream.get_mut().flush().map_err(|error| normalize_timeout(error, self.phase))
     }
 }
 fn checked_deadline(timeout: Duration) -> io::Result<Instant> {
@@ -88,6 +99,24 @@ impl Wire {
         connector: Option<tungstenite::Connector>,
         budget: Duration,
     ) -> Result<Self> {
+        Self::establish(address, request, connector, budget, 0)
+    }
+
+    pub(super) fn connect_buffered_tls(
+        address: SocketAddr,
+        request: tungstenite::handshake::client::Request,
+        connector: Option<tungstenite::Connector>,
+    ) -> Result<Self> {
+        Self::establish(address, request, connector, CONNECT_TIMEOUT, TLS_READ_CAPACITY)
+    }
+
+    fn establish(
+        address: SocketAddr,
+        request: tungstenite::handshake::client::Request,
+        connector: Option<tungstenite::Connector>,
+        budget: Duration,
+        read_capacity: usize,
+    ) -> Result<Self> {
         let scheme = request.uri().scheme_str();
         if !(scheme == Some("wss") || (scheme == Some("ws") && address.ip().is_loopback())) {
             return Err("unapproved websocket transport scheme".into());
@@ -98,6 +127,8 @@ impl Wire {
         let deadline = checked_deadline(budget).map_err(|error| error.to_string())?;
         let timeout = remaining_time(deadline).map_err(|error| error.to_string())?;
         let stream = TcpStream::connect_timeout(&address, timeout).map_err(|error| error.to_string())?;
+        let capacity = if scheme == Some("wss") { read_capacity } else { 0 };
+        let stream = BufReader::with_capacity(capacity, stream);
         let stream = DeadlineStream { stream, deadline, phase: IoPhase::Establishing };
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_LINE))
@@ -152,6 +183,42 @@ mod tls_retry_tests {
     use std::{net::TcpListener, sync::mpsc, thread};
     use tungstenite::client::IntoClientRequest;
     use tungstenite::Message;
+
+    #[test]
+    fn buffered_bytes_obey_deadlines_and_survive_control_writes() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = super::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let timeout = Some(Duration::from_secs(2));
+        tcp.set_read_timeout(timeout).unwrap();
+        peer.set_read_timeout(timeout).unwrap();
+        peer.set_write_timeout(timeout).unwrap();
+        let mut stream = super::DeadlineStream {
+            stream: BufReader::with_capacity(super::TLS_READ_CAPACITY, tcp),
+            deadline: Instant::now(),
+            phase: super::IoPhase::Established,
+        };
+        peer.write_all(b"firstsecond").unwrap();
+        let pending = stream.stream.fill_buf().unwrap().to_owned();
+        assert!(!pending.is_empty());
+        let mut first = [0; 5];
+        assert_eq!(stream.read(&mut first).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(stream.stream.buffer(), pending);
+        stream.reset_deadline().unwrap();
+        stream.write_all(b"ok").unwrap();
+        stream.flush().unwrap();
+        assert_eq!(stream.stream.buffer(), pending);
+        let mut control = [0; 2];
+        peer.read_exact(&mut control).unwrap();
+        assert_eq!(&control, b"ok");
+        stream.reset_deadline().unwrap();
+        stream.read_exact(&mut first).unwrap();
+        let mut next = [0; 6];
+        stream.read_exact(&mut next).unwrap();
+        assert_eq!(&first, b"first");
+        assert_eq!(&next, b"second");
+    }
 
     #[test]
     fn plain_websocket_is_restricted_to_loopback_before_dial() {
@@ -233,7 +300,7 @@ mod tls_retry_tests {
             let expiry_listener=TcpListener::bind("127.0.0.1:0").unwrap();
             let stream=super::TcpStream::connect(expiry_listener.local_addr().unwrap()).unwrap();
             let (_peer,_)=expiry_listener.accept().unwrap();
-            let mut expired=super::DeadlineStream{stream,deadline:expiry_start,phase:super::IoPhase::Establishing};
+            let mut expired=super::DeadlineStream{stream:super::BufReader::with_capacity(0,stream),deadline:expiry_start,phase:super::IoPhase::Establishing};
             assert_eq!(expired.remaining_timeout().unwrap_err().kind(),io::ErrorKind::TimedOut,
                 "establishment absolute-deadline expiry must remain TimedOut");
             expired.phase=super::IoPhase::Established;

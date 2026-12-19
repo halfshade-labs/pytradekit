@@ -42,7 +42,7 @@ impl RotationPolicy {
     fn due(self,due:u64,now:u64)->bool{now>=due}
 }
 #[derive(Clone,Copy,Default)]
-struct LifecyclePolicy {spot_dns:bool,primary_probe:bool,recovery:RecoveryPolicy,rotation:RotationPolicy}
+struct LifecyclePolicy {spot_dns:bool,perpetual_recovery:bool,recovery:RecoveryPolicy,rotation:RotationPolicy}
 fn public_jitter(spread:u64)->Result<u64>{
     if spread==0{return Ok(0)}
     // Retry-only entropy, never on the quote path. Rejection sampling preserves
@@ -1097,7 +1097,7 @@ impl Runtime {
         let mode = select_ingress_mode(std::env::var_os("CEA_NATIVE_INGRESS_COOPERATE").as_deref(), true)?;
         let policy = LifecyclePolicy {
             spot_dns: true,
-            primary_probe: settings.mode == "shadow",
+            perpetual_recovery: settings.mode == "shadow",
             ..LifecyclePolicy::default()
         };
         Self::start_with_subscriptions(settings, policy, true, mode, probe, native_spot)
@@ -1151,7 +1151,7 @@ impl Runtime {
         if matches!(spot_probe, SpotProbe::ReceiveStages) {
             control.spot_decode_failures = Some(Arc::new(AtomicU64::new(0)));
         }
-        if lifecycle.primary_probe {
+        if lifecycle.perpetual_recovery {
             control.perpetual_diagnostics = Some(Arc::new(PerpetualDiagnostics::default()));
         }
         let spot_route = if lifecycle.spot_dns { spot_dns::Route::new(&settings.spot).map(Arc::new) } else { None };
@@ -1182,6 +1182,7 @@ impl Runtime {
         let physical=self.control.physical.clone();let wake=self.control.wake.clone();
         let diagnostics = self.control.perpetual_diagnostics.as_ref()
             .filter(|_| !spot && slot < 2).cloned();
+        let buffer_tls = self.lifecycle.perpetual_recovery && !spot && symbols.len() > 1;
         let spot_observer = self.control.spot_ingress.as_ref().filter(|_| spot && venue.is_none()).cloned();
         let spot_decode_failures = self.control.spot_decode_failures.as_ref().filter(|_| spot && venue.is_none()).cloned();
         let mut initial = json!({"type":"route","route":route,"slot":slot,"spot":spot,"token":"pending","generation":1,"connected":false,"replacement":replacement,"applied":[]});
@@ -1240,6 +1241,8 @@ impl Runtime {
                             let (address, socket) = route.connect(&endpoint)?;
                             dialed = Some(address);
                             socket
+                        } else if buffer_tls {
+                            PublicSocket::connect_perpetual(endpoint.address, &endpoint.uri)?
                         } else {
                             PublicSocket::connect(endpoint.address, &endpoint.uri)?
                         };
