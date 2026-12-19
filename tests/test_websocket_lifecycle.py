@@ -710,6 +710,8 @@ def test_run_exit_summary_survives_next_generation(manager, sockets):
 def test_current_registered_close_keeps_code_phase_and_reason_after_replacement(manager, sockets):
     manager.connect()
     socket = sockets[0]
+    # The fake exposes connected before the socket thread dispatches on_open.
+    assert socket.opened.wait(1), 'wrapped on_open did not complete'
     socket.callbacks['on_close'](socket, 1006, 'test-private-remote-close-reason')
     wait_for(lambda: manager.get_connection_health()['generation'] == 2)
     rows = transport_events(manager.logger, 'close')
