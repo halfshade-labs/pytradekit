@@ -184,3 +184,22 @@ each handshake at 1200 ms. Only the fastest verified connection subscribes.
 The matching ACK updates the in-memory preference across pool changes.
 No credentials, config writes, new quote permissions or fallback to plaintext.
 Normal generation, backoff, ingress and freshness checks continue to apply.
+
+
+### Quiet perpetual connections
+
+The configured live opt-in \`Runtime::start_configured_with_feed_recovery\`
+retains spot DNS recovery. For a shadow-mode cohort of at least two symbols
+it also checks acknowledged Binance perpetual slot zero, including a new
+slot-zero replacement. Unchanged clients, slot one and spot do not probe.
+
+After ten seconds of consecutive idle reads the worker sends one empty
+WebSocket Ping. A frame received before the next timeout clears the probe.
+If reads remain idle for five more seconds, the worker retires the connection
+through the existing generation, backoff and resubscription path. Time spent
+waiting to offer a frame does not start an idle timer. A Pong never enters
+the quote queue. Existing subscription, freshness and promotion checks apply.
+
+\`Control::primary_probe_counts\` returns cumulative sent, resumed, timeout
+and send-error counts for the opted-in shadow session. Resumed means inbound
+transport activity. Use the delivery counters to assess quote availability.

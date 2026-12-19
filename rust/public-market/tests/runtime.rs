@@ -476,3 +476,113 @@ mod foundation_runtime_tests {
         fixture.finish();fixture.assert_clean(4);
     }
 }
+
+// Keep the first primary TCP connection open even after its peer stops
+// answering. An idle open socket is different from an EOF or a failed dial.
+#[test]
+fn quiet_primary_probes_before_reconnecting_only_the_unresponsive_generation() {
+    use ptk_public_market::runtime::{Endpoint, SpotProbe};
+    use std::net::TcpStream;
+    use tungstenite::WebSocket;
+
+    fn listen() -> (TcpListener, Endpoint) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        (listener, Endpoint { address, uri: format!("ws://localhost:{}/ws", address.port()) })
+    }
+    fn accept(listener: &TcpListener, wait: u64) -> WebSocket<TcpStream> {
+        let deadline = Instant::now() + Duration::from_secs(wait);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "no new physical generation");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("fixture accept failed: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut socket = tungstenite::accept(stream).unwrap();
+        let request: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(request["method"], "SUBSCRIBE");
+        socket.send(Message::Text(json!({"result":null,"id":request["id"]}).to_string().into())).unwrap();
+        socket
+    }
+    let (primary, perpetual) = listen();
+    let (backup, other) = listen();
+    let (spot, spot_endpoint) = listen();
+    let settings = Settings {
+        mode: "shadow".into(), session: "silent-open".into(), perpetual, spot: spot_endpoint,
+        perpetual_symbols: vec!["BTCUSDT".into(), "ETHUSDT".into()],
+        spot_symbols: vec!["BTCUSDT".into()], fixture_backup_endpoint: Some(other),
+        fixture_wall_ms: None,
+    };
+    let mut runtime = Runtime::start_configured_with_feed_recovery(settings, Default::default(), SpotProbe::Off).unwrap();
+    let mut old = accept(&primary, 4);
+    let mut shadow = accept(&backup, 4);
+    let mut cash = accept(&spot, 4);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while runtime.accounting()["acknowledged"] != 3 {
+        runtime.recv(Duration::from_millis(25)).unwrap();
+        assert!(Instant::now() < deadline);
+    }
+    let control = runtime.control();
+    let before = control.physical.lock().unwrap().clone();
+    let main = before.iter().find(|(_, state)| state["spot"] == false && state["slot"] == 0).unwrap().0;
+    old.get_mut().set_read_timeout(Some(Duration::from_secs(17))).unwrap();
+    assert!(matches!(old.read().unwrap(), Message::Ping(bytes) if bytes.is_empty()));
+    old.flush().unwrap(); // deliver the automatic Pong, without sending a quote
+    let responsive = Instant::now();
+    assert!(matches!(old.read().unwrap(), Message::Ping(bytes) if bytes.is_empty()));
+    assert!(responsive.elapsed() >= Duration::from_secs(9));
+    assert_eq!(*control.physical.lock().unwrap(), before);
+
+    // No more reads or writes on old. The queued automatic Pong cannot flush.
+    let silent = Instant::now();
+    let _new = accept(&primary, 13);
+    assert!(silent.elapsed() >= Duration::from_secs(5));
+    let mut retired = false;
+    let mut restored = false;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !restored {
+        for row in runtime.recv(Duration::from_millis(25)).unwrap() {
+            let action = &row["action"];
+            assert_eq!(action["type"], "route");
+            assert_eq!(action["route"].as_str(), Some(main.as_str()));
+            if action["connected"] == false {
+                assert!(!retired);
+                retired = true;
+            } else {
+                assert!(retired);
+                assert_eq!(action["generation"], 2);
+                assert_ne!(action["token"], before[main]["token"]);
+                restored = true;
+            }
+        }
+        assert!(Instant::now() < deadline);
+    }
+    for socket in [&mut shadow, &mut cash] {
+        socket.get_mut().set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        assert!(matches!(socket.read(), Err(tungstenite::Error::Io(error))
+            if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)));
+    }
+    let counts = control.primary_probe_counts().unwrap();
+    assert_eq!((counts.sent, counts.resumed, counts.timeouts, counts.send_errors), (2, 1, 1, 0));
+    assert_eq!(runtime.accounting()["wire_raw_received"], 0);
+    assert_eq!(runtime.accounting()["supplied"], 0);
+    assert_eq!(runtime.accounting()["workers"], 3);
+    assert_eq!(runtime.accounting()["acknowledged"], 3);
+    assert!(runtime.accounting()["first_failure"].is_null());
+    runtime.request_handoff_shutdown().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !runtime.handoff_shutdown_ready().unwrap() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runtime.shutdown().unwrap();
+    assert_eq!(runtime.accounting()["workers"], 0);
+}
