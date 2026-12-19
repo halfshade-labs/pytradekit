@@ -129,7 +129,10 @@ impl PublicSocket {
     /// Address resolution and allowed endpoint policy belong to explicit control.
     /// A supplied loopback address permits real offline framing/TLS fixtures.
     pub fn connect(address: SocketAddr, uri: &str) -> Result<Self> {
-        Self::connect_with(address,uri,None)
+        Self::connect_with(address,uri,None,false)
+    }
+    pub(crate) fn connect_perpetual(address: SocketAddr, uri: &str) -> Result<Self> {
+        Self::connect_with(address,uri,None,true)
     }
     pub(crate) fn connect_timed(address: SocketAddr, uri: &str, budget: std::time::Duration) -> Result<Self> {
         Self::validate_endpoint(address, uri)?;
@@ -143,7 +146,7 @@ impl PublicSocket {
         if !address.ip().is_loopback() {return Err("fixture CA requires loopback address".into())}
         let certificate=native_tls::Certificate::from_pem(ca_pem).map_err(|e|e.to_string())?;
         let tls=native_tls::TlsConnector::builder().add_root_certificate(certificate).build().map_err(|e|e.to_string())?;
-        Self::connect_with(address,uri,Some(tungstenite::Connector::NativeTls(tls)))
+        Self::connect_with(address,uri,Some(tungstenite::Connector::NativeTls(tls)),true)
     }
     pub fn validate_endpoint(address: SocketAddr, uri: &str) -> Result<()> {
         let request = uri
@@ -160,10 +163,14 @@ impl PublicSocket {
         }
         Ok(())
     }
-    fn connect_with(address:SocketAddr,uri:&str,connector:Option<tungstenite::Connector>)->Result<Self> {
+    fn connect_with(address:SocketAddr,uri:&str,connector:Option<tungstenite::Connector>,buffered_tls:bool)->Result<Self> {
         Self::validate_endpoint(address, uri)?;
         let request = uri.into_client_request().map_err(|error| error.to_string())?;
-        let wire = Wire::connect(address, request, connector)?;
+        let wire = if buffered_tls {
+            Wire::connect_buffered_tls(address, request, connector)?
+        } else {
+            Wire::connect(address, request, connector)?
+        };
         Ok(Self { wire, pending: None, messages: 0, bytes: 0 })
     }
     pub fn subscribe(&mut self,request: u64,symbols: &[String]) -> Result<()> {
