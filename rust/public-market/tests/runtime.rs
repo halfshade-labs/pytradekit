@@ -29,6 +29,7 @@ fn actual_workers_ack_reconnect_rotate_and_join_exactly(){
             let (stream,_)=match listener.accept(){Ok(v)=>v,Err(e)if e.kind()==std::io::ErrorKind::WouldBlock=>{std::thread::sleep(Duration::from_millis(5));continue},Err(e)=>panic!("{e}")};
             connection+=1;let id=connection;let stop=stop.clone();let closed_perpetual=closed_perpetual.clone();
             clients.push(std::thread::spawn(move||{
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
                 let mut perpetual=false;
                 let mut socket=tungstenite::accept_hdr(stream,|request:&tungstenite::handshake::server::Request,response|{
@@ -128,6 +129,7 @@ mod native_bn_decimal_string_tests {
                     let unclean_closes = server_unclean_closes.clone();
                     peers.push(std::thread::spawn(move||{
                         let served=(||->std::result::Result<(),String>{
+                            stream.set_nonblocking(false).map_err(|e| e.to_string())?;
                             stream.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e|e.to_string())?;
                             stream.set_write_timeout(Some(Duration::from_millis(500))).map_err(|e|e.to_string())?;
                             let mut path=String::new();
@@ -307,6 +309,7 @@ mod foundation_runtime_tests {
     fn serve_peer(stream:std::net::TcpStream,control:PeerControl) {
         let mut record=None;
         let result=(||->Result<(),String> {
+            stream.set_nonblocking(false).map_err(|e| e.to_string())?;
             stream.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e|e.to_string())?;
             stream.set_write_timeout(Some(Duration::from_millis(500))).map_err(|e|e.to_string())?;
             let mut path=String::new();
