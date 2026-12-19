@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from pytradekit.utils.dynamic_types import BinanceWebSocket
+from pytradekit.utils.time_handler import get_monotonic_timestamp_ns
 from pytradekit.ws.binance_ws import BinanceWsManager
 from pytradekit.ws.redundant_bookticker import (
     INGRESS_SERIAL, LOGICAL_FEED_ID, PHYSICAL_ROUTE, SYMBOL_EPOCH,
@@ -41,6 +42,7 @@ class Physical:
         self.generation = 1
         self.connected = True
         self.closed = False
+        self.close_completed = Event()
         self.targets = frozenset()
         self.applied = Event()
         self.block = None
@@ -66,6 +68,7 @@ class Physical:
         self.connected = False
         if self.block:
             self.block.set()
+        self.close_completed.set()
 
     def quote(self, update=1, **changes):
         frame = dict({'s': 'BTCUSDT', 'u': update, 'b': '100', 'a': '101',
@@ -103,6 +106,19 @@ def drain(feed):
 
 def epoch(feed, symbol='BTCUSDT'):
     return feed.get_public_feed_state()['symbols'][symbol]['epoch']
+
+
+def wait_for_reconciliation(feed, manager):
+    # Physical.applied can still refer to an earlier target set and fires
+    # before the reconciliation worker commits its result under the feed lock.
+    deadline = get_monotonic_timestamp_ns() + 1_000_000_000
+    while get_monotonic_timestamp_ns() < deadline:
+        with feed._lock:
+            route = next(r for r in feed._routes.values() if r.manager is manager)
+            if route.applied == manager.targets == feed._targets:
+                return
+        feed._stop.wait(0.002)
+    pytest.fail('replacement did not reconcile the current targets')
 
 
 def test_single_failure_duplicate_backup_preserves_epoch_and_original_times(rig):
@@ -247,20 +263,23 @@ def test_rotation_requires_final_targets_on_replacement_before_break(rig):
     clock.advance(10_000)
     feed._poll()
     replacement = managers[2]
-    assert replacement.applied.wait(1)
+    wait_for_reconciliation(feed, replacement)
     assert not a.closed
+    replacement.block = Event()
     feed.update_bookticker_stream(('BTCUSDT',))
     replacement.quote(2, E=clock.now, **{RECEIVE: clock.now})
     # Reconciliation is deliberately unfinished: no premature close.
-    with feed._lock:
-        route = feed._routes[replacement.stream] if replacement.stream in feed._routes else next(
-            route for route in feed._routes.values() if route.manager is replacement)
-        route.applied = frozenset(('BTCUSDT', 'ETHUSDT'))
-        feed._drain_route(route)
-        assert feed._rotate() == []
-        route.applied = frozenset(('BTCUSDT',))
+    try:
+        with feed._lock:
+            route = next(r for r in feed._routes.values() if r.manager is replacement)
+            assert route.applied == frozenset(('BTCUSDT', 'ETHUSDT'))
+            feed._drain_route(route)
+            assert feed._rotate() == []
+    finally:
+        replacement.block.set()
+    wait_for_reconciliation(feed, replacement)
     feed._poll()
-    feed._cleaner.join(timeout=0.01)  # Cleanup runs independently of selection.
+    assert a.close_completed.wait(1)
     assert a.closed
     assert not b.closed
     assert len(managers) == 3
@@ -275,7 +294,7 @@ def test_rotation_timeout_retains_old_and_never_rotates_both_slots(rig):
     replacement = managers[-1]
     clock.advance(500)
     feed._poll()
-    feed._cleaner.join(timeout=0.01)
+    assert replacement.close_completed.wait(1)
     assert replacement.closed
     assert not managers[0].closed
     assert not managers[1].closed
@@ -373,7 +392,7 @@ def test_slow_old_socket_cleanup_never_blocks_selector(rig):
     clock.advance(10_000)
     feed._poll()
     replacement = managers[-1]
-    assert replacement.applied.wait(1)
+    wait_for_reconciliation(feed, replacement)
     release, entered = Event(), Event()
     original = managers[0].close
     def slow_close():
@@ -607,14 +626,10 @@ def test_shadow_primary_rotation_uses_primary_watermark_when_backup_is_ahead(rig
     feed._poll()
     replacement = managers[-1]
     feed.update_bookticker_stream(('BTCUSDT',))
-    assert replacement.applied.wait(1)
-    # Both target reconciliation and readiness are deterministic under the feed lock.
-    with feed._lock:
-        route = next(route for route in feed._routes.values() if route.manager is replacement)
-        route.applied = frozenset(('BTCUSDT',))
+    wait_for_reconciliation(feed, replacement)
     replacement.quote(11, E=clock.now, **{RECEIVE: clock.now})
     feed._poll()
-    feed._cleaner.join(timeout=0.02)
+    assert a.close_completed.wait(1)
     assert a.closed
     assert not replacement.closed
     assert [frame['u'] for frame in drain(feed)] == [11]
