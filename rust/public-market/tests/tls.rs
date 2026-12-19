@@ -10,7 +10,7 @@ impl Fixture {
         let root=std::env::temp_dir().join(format!("ptk-public-tls-{}-{id}",std::process::id()));
         fs::create_dir(&root).unwrap();
         let fixture=Self(root);
-        fixture.openssl(&["req","-x509","-newkey","rsa:2048","-nodes","-keyout","key.pem","-out","ca.pem","-days","1","-subj","/CN=localhost","-addext","subjectAltName=DNS:localhost,IP:127.0.0.1"]);
+        fixture.openssl(&["req","-x509","-newkey","rsa:2048","-nodes","-keyout","key.pem","-out","ca.pem","-days","1","-subj","/CN=localhost","-addext","subjectAltName=DNS:localhost,IP:127.0.0.1","-addext","extendedKeyUsage=serverAuth"]);
         fixture.openssl(&["pkcs12","-export","-inkey","key.pem","-in","ca.pem","-out","identity.p12","-passout","pass:fixture-only"]);
         fixture
     }
@@ -78,6 +78,7 @@ fn foundation_tls_fragmented_quote_recovers_after_idle_and_quiet_read() {
                     Err(error)=>return Err(error.to_string()),
                 }
             };
+            stream.set_nonblocking(false).map_err(|e| e.to_string())?;
             stream.set_read_timeout(Some(Duration::from_secs(2))).map_err(|e|e.to_string())?;
             stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|e|e.to_string())?;
             let tls=acceptor.accept(stream).map_err(|e|e.to_string())?;

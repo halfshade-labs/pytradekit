@@ -1467,6 +1467,8 @@ mod lifecycle_tests {
                     let stream=match listener.accept(){Ok((stream,_))=>stream,Err(e)if e.kind()==std::io::ErrorKind::WouldBlock=>{thread::sleep(Duration::from_millis(2));continue},Err(e)=>panic!("{e}")};
                     let (stop,quotes,withhold,arrivals,counts,sequence)=(server_stop.clone(),server_quotes.clone(),server_withhold.clone(),server_arrivals.clone(),counts.clone(),sequence.clone());
                     clients.push(thread::spawn(move||{
+                        // Accepted sockets can inherit nonblocking mode from the listener on macOS.
+                        stream.set_nonblocking(false).unwrap();
                         stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();stream.set_write_timeout(Some(Duration::from_millis(250))).unwrap();let mut path=String::new();
                         let mut socket=tungstenite::accept_hdr(stream,|request:&tungstenite::handshake::server::Request,response|{path=request.uri().path().into();Ok(response)}).unwrap();
                         let request:Value=serde_json::from_str(&socket.read().unwrap().into_text().unwrap()).unwrap();let generation=request["id"].as_u64().unwrap();
@@ -1671,6 +1673,7 @@ mod handoff_tests {
                     if let Ok((tcp,_)) = listener.accept() {break tcp;}
                     thread::sleep(poll);
                 };
+                tcp.set_nonblocking(false).unwrap();
                 tcp.set_read_timeout(Some(limit)).unwrap();
                 tcp.set_write_timeout(Some(limit)).unwrap();
                 let mut peer = tungstenite::accept(tcp).unwrap();
@@ -2214,6 +2217,7 @@ mod foundation_promotion_tests {
     impl Drop for Fixture {fn drop(&mut self){if self.join.is_some(){let _=self.finish();}}}
 
     fn serve(stream:TcpStream,stop:Arc<AtomicBool>,active:Arc<Mutex<Vec<TcpStream>>>)->std::result::Result<(),String> {
+        stream.set_nonblocking(false).map_err(|e| e.to_string())?;
         stream.set_read_timeout(Some(Duration::from_millis(250))).map_err(|error|error.to_string())?;
         stream.set_write_timeout(Some(Duration::from_millis(250))).map_err(|error|error.to_string())?;
         active.lock().unwrap().push(stream.try_clone().map_err(|error|error.to_string())?);
@@ -2938,6 +2942,7 @@ mod ingress_credit_v2_tests {
             let join=thread::spawn(move||->Result<()> {
                 let until=Instant::now()+LIMIT;
                 let stream=loop {match listener.accept(){Ok((stream,_))=>break stream,Err(error)if error.kind()==std::io::ErrorKind::WouldBlock=>{if Instant::now()>=until{return Err("credit fixture accept timeout".into())}thread::yield_now();},Err(error)=>return Err(error.to_string())}};
+                stream.set_nonblocking(false).map_err(|e| e.to_string())?;
                 stream.set_read_timeout(Some(LIMIT)).map_err(|error|error.to_string())?;stream.set_write_timeout(Some(LIMIT)).map_err(|error|error.to_string())?;
                 let mut socket=tungstenite::accept(stream).map_err(|error|error.to_string())?;
                 let request:Value=serde_json::from_str(&socket.read().map_err(|error|error.to_string())?.into_text().map_err(|error|error.to_string())?).map_err(|error|error.to_string())?;
@@ -3025,6 +3030,7 @@ mod ingress_credit_v2_tests {
                         Err(error) => panic!("spot fixture accept: {error}"),
                     }
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(LIMIT)).unwrap();
                 stream.set_write_timeout(Some(LIMIT)).unwrap();
                 let mut socket = tungstenite::accept(stream).unwrap();

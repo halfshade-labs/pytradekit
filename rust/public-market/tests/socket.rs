@@ -42,6 +42,7 @@ mod foundation_wire_tests {
                         Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>std::thread::sleep(Duration::from_millis(2)),
                         Err(e)=>return Err(e.to_string()),}
                 };
+                stream.set_nonblocking(false).map_err(|e| e.to_string())?;
                 stream.set_read_timeout(Some(Duration::from_millis(500))).map_err(|e|e.to_string())?;
                 stream.set_write_timeout(Some(Duration::from_millis(500))).map_err(|e|e.to_string())?;
                 let mut socket=tungstenite::accept(stream).map_err(|e|e.to_string())?;

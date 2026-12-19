@@ -289,6 +289,7 @@ mod tests {
                     }
                     thread::sleep(Duration::from_millis(1));
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(limit)).unwrap();
                 stream.set_write_timeout(Some(limit)).unwrap();
                 let mut socket = tungstenite::accept(stream).unwrap();

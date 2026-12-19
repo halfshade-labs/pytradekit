@@ -40,6 +40,7 @@ impl Peer {
         loop {
             assert!(Instant::now() < deadline, "physical worker did not connect");
             if let Ok((stream, _)) = self.0.accept() {
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(WAIT)).unwrap();
                 stream.set_write_timeout(Some(WAIT)).unwrap();
                 return tungstenite::accept(stream).unwrap();

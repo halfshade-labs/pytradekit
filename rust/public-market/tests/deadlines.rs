@@ -51,6 +51,7 @@ impl Fixture {
         let join = thread::spawn(move || {
             let stream = accept_before(&listener, &server_stop)?;
             stream.set_nodelay(true).map_err(|error| error.to_string())?;
+            stream.set_nonblocking(false).map_err(|e| e.to_string())?;
             stream.set_read_timeout(Some(Duration::from_millis(250))).map_err(|error| error.to_string())?;
             stream.set_write_timeout(Some(Duration::from_millis(250))).map_err(|error| error.to_string())?;
             *server_active.lock().unwrap() = Some(stream.try_clone().map_err(|error| error.to_string())?);
