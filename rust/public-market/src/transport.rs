@@ -175,6 +175,9 @@ impl PublicSocket {
         })?;
         self.pending=Some(request);Ok(())
     }
+    pub(crate) fn ping_idle(&mut self) -> Result<()> {
+        self.wire.send(|| Ok(Message::Ping(Default::default())))
+    }
     /// ACK and keepalive are returned explicitly; no silent event consumption.
     pub fn receive(&mut self) -> Result<Value> {
         match self.receive_timeout()? { Reception::Event(value)=>Ok(value),Reception::Idle=>Err("physical receive timeout".into()) }

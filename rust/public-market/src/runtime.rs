@@ -42,7 +42,7 @@ impl RotationPolicy {
     fn due(self,due:u64,now:u64)->bool{now>=due}
 }
 #[derive(Clone,Copy,Default)]
-struct LifecyclePolicy {spot_dns:bool,recovery:RecoveryPolicy,rotation:RotationPolicy}
+struct LifecyclePolicy {spot_dns:bool,primary_probe:bool,recovery:RecoveryPolicy,rotation:RotationPolicy}
 fn public_jitter(spread:u64)->Result<u64>{
     if spread==0{return Ok(0)}
     // Retry-only entropy, never on the quote path. Rejection sampling preserves
@@ -386,8 +386,9 @@ pub struct Control {
     pub failure_progress:Arc<Mutex<Option<FailureProgress>>>,
     spot_ingress: Option<Arc<Mutex<Option<Arc<SpotIngress>>>>>,
     spot_decode_failures: Option<Arc<AtomicU64>>,
+    primary_probes: Option<Arc<PrimaryProbes>>,
 }
-impl Default for Control {fn default()->Self{Self{wake:WakeSignal::default(),physical:Arc::new(Mutex::new(BTreeMap::new())),promotion:Arc::new(Mutex::new(None)),origin:Instant::now(),fixture_wall:Arc::new(AtomicI64::new(0)),failure:Arc::new(Mutex::new(None)),failure_accounting:Arc::new(Mutex::new(None)),handoff:None,failure_progress:Arc::new(Mutex::new(None)),spot_ingress:None,spot_decode_failures:None}}}
+impl Default for Control {fn default()->Self{Self{wake:WakeSignal::default(),physical:Arc::new(Mutex::new(BTreeMap::new())),promotion:Arc::new(Mutex::new(None)),origin:Instant::now(),fixture_wall:Arc::new(AtomicI64::new(0)),failure:Arc::new(Mutex::new(None)),failure_accounting:Arc::new(Mutex::new(None)),handoff:None,failure_progress:Arc::new(Mutex::new(None)),spot_ingress:None,spot_decode_failures:None,primary_probes:None}}}
 impl Control {pub fn clock(&self)->Clock {let mut c=clock(self.origin);let wall=self.fixture_wall.load(Ordering::Acquire);if wall!=0{c.wall_ms=wall+c.monotonic_ms;}c}}
 impl Control {
     fn spot_ingress_generation(&self, token: &str, generation: u64) -> Option<Arc<SpotIngress>> {
@@ -441,6 +442,138 @@ impl Control {
         read(ingress, ingress.credit_wait.as_ref()?)
     }
 }
+// A live TCP descriptor can stop delivering frames for much longer than
+// the market's freshness budget. Probe only an acknowledged public slot
+// after consecutive idle reads. A quiet market may still answer a Ping.
+const PRIMARY_IDLE: Duration = Duration::from_secs(10);
+const PRIMARY_REPLY: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+enum PrimarySilence {
+    #[default]
+    Active,
+    Quiet(Instant),
+    Probing(Instant),
+}
+
+#[derive(Debug, PartialEq)]
+enum IdleAction {
+    Wait,
+    Ping,
+    Reconnect,
+}
+
+impl PrimarySilence {
+    fn idle(&mut self, now: Instant) -> IdleAction {
+        match *self {
+            Self::Active => *self = Self::Quiet(now),
+            Self::Quiet(start) if now.duration_since(start) >= PRIMARY_IDLE => {
+                *self = Self::Probing(now);
+                return IdleAction::Ping;
+            }
+            Self::Probing(sent) if now.duration_since(sent) >= PRIMARY_REPLY => {
+                return IdleAction::Reconnect;
+            }
+            _ => {}
+        }
+        IdleAction::Wait
+    }
+
+    fn observe(
+        &mut self,
+        frame: &Reception,
+        socket: &mut WorkerSocket,
+        counts: &PrimaryProbes,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        if matches!(frame, Reception::Event(_)) {
+            if self.activity() {
+                counts.resumed.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match self.idle(Instant::now()) {
+            IdleAction::Wait => {}
+            IdleAction::Ping => {
+                let WorkerSocket::Binance(public) = socket else {
+                    return Err("invalid perpetual probe route".into());
+                };
+                if let Err(error) = public.ping_idle() {
+                    counts.send_errors.fetch_add(1, Ordering::Relaxed);
+                    return Err(error);
+                }
+                counts.sent.fetch_add(1, Ordering::Relaxed);
+            }
+            IdleAction::Reconnect => {
+                counts.timeouts.fetch_add(1, Ordering::Relaxed);
+                return Err("perpetual idle probe timeout".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn activity(&mut self) -> bool {
+        let resumed = matches!(self, Self::Probing(_));
+        *self = Self::Active;
+        resumed
+    }
+}
+
+#[derive(Default)]
+struct PrimaryProbes {
+    sent: AtomicU64,
+    resumed: AtomicU64,
+    timeouts: AtomicU64,
+    send_errors: AtomicU64,
+}
+
+/// Cumulative process counts for slot zero, including its replacements.
+/// Any inbound frame proves transport activity, never quote eligibility.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrimaryProbeCounts {
+    pub sent: u64,
+    pub resumed: u64,
+    pub timeouts: u64,
+    pub send_errors: u64,
+}
+
+impl Control {
+    pub fn primary_probe_counts(&self) -> Option<PrimaryProbeCounts> {
+        self.primary_probes.as_ref().map(|counts| PrimaryProbeCounts {
+            sent: counts.sent.load(Ordering::Relaxed),
+            resumed: counts.resumed.load(Ordering::Relaxed),
+            timeouts: counts.timeouts.load(Ordering::Relaxed),
+            send_errors: counts.send_errors.load(Ordering::Relaxed),
+        })
+    }
+}
+
+#[test]
+fn primary_silence_uses_consecutive_idle_reads_and_one_outstanding_ping() {
+    use IdleAction::*;
+    let mut quiet = PrimarySilence::default();
+    let start = Instant::now();
+    let before = Duration::from_nanos(1);
+    assert_eq!(quiet.idle(start), Wait);
+    assert_eq!(quiet.idle(start + PRIMARY_IDLE - before), Wait);
+    assert!(!quiet.activity());
+    let next = start + PRIMARY_IDLE;
+    assert_eq!(quiet.idle(next), Wait);
+    let ping = next + PRIMARY_IDLE;
+    assert_eq!(quiet.idle(ping), Ping);
+    assert_eq!(quiet.idle(ping + PRIMARY_REPLY - before), Wait);
+    assert!(quiet.activity());
+    assert!(!quiet.activity());
+    // A pause spent outside socket reads must not start a probe or time it out.
+    let later = ping + Duration::from_secs(120);
+    assert_eq!(quiet.idle(later), Wait);
+    assert_eq!(quiet.idle(later + PRIMARY_IDLE), Ping);
+    assert_eq!(quiet.idle(later + PRIMARY_IDLE + PRIMARY_REPLY), Reconnect);
+}
+
 pub struct Runtime {
     spot_route: Option<Arc<spot_dns::Route>>,
     settings:Settings, workers:BTreeMap<String,Worker>, sender:SyncSender<Event>, receiver:Receiver<Event>,
@@ -724,6 +857,20 @@ impl Runtime {
         Self::start_with_subscriptions(settings, policy, true, mode, probe, native_spot)
     }
 
+    /// Configured live feeds only. Preserve spot DNS recovery and probe
+    /// silence on multi-symbol shadow-mode perpetual slot zero.
+    pub fn start_configured_with_feed_recovery(
+        settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe,
+    ) -> Result<Self> {
+        let mode = select_ingress_mode(std::env::var_os("CEA_NATIVE_INGRESS_COOPERATE").as_deref(), true)?;
+        let policy = LifecyclePolicy {
+            spot_dns: true,
+            primary_probe: settings.mode == "shadow",
+            ..LifecyclePolicy::default()
+        };
+        Self::start_with_subscriptions(settings, policy, true, mode, probe, native_spot)
+    }
+
     fn start_with_ingress_mode(settings:Settings,lifecycle:LifecyclePolicy,configured:bool,ingress_mode:IngressMode)->Result<Self>{
         Self::start_with_modes(settings, lifecycle, configured, ingress_mode, SpotProbe::Off)
     }
@@ -772,6 +919,9 @@ impl Runtime {
         if matches!(spot_probe, SpotProbe::ReceiveStages) {
             control.spot_decode_failures = Some(Arc::new(AtomicU64::new(0)));
         }
+        if lifecycle.primary_probe {
+            control.primary_probes = Some(Arc::new(PrimaryProbes::default()));
+        }
         let spot_route = if lifecycle.spot_dns { spot_dns::Route::new(&settings.spot).map(Arc::new) } else { None };
         let mut this=Self {spot_route,settings,workers:BTreeMap::new(),sender,receiver,native_spot,native_spot_generation:Arc::new(AtomicU64::new(0)),failure:control.failure.clone(),origin:control.origin,next:0,generations:BTreeMap::new(),memberships,serials:BTreeMap::new(),supplied:0,retired:0,fixture_wall,anchored:false,received:Arc::new(AtomicU64::new(0)),retired_frames:0,queue_age:AgeStats::default(),source_age:AgeStats::default(),control,recv_total:Timing::default(),channel_wait:Timing::default(),lifecycle,retiring:BTreeMap::new(),pending_targets:None,ingress_mode,ingress_credits:if ingress_mode==IngressMode::V2{Some(IngressCredits::new())}else{None}};
         this.spawn(0,false,false)?;
@@ -798,6 +948,8 @@ impl Runtime {
         let stop=Arc::new(AtomicBool::new(false));let worker_stop=stop.clone();let failure=self.failure.clone();let sender=self.sender.clone();
         let origin=self.origin;let fixture_wall=self.fixture_wall.clone();let received=self.received.clone();let id=route.clone();let session=self.settings.session.clone();
         let physical=self.control.physical.clone();let wake=self.control.wake.clone();
+        let probes = self.control.primary_probes.as_ref()
+            .filter(|_| !spot && slot == 0 && symbols.len() > 1).cloned();
         let spot_observer = self.control.spot_ingress.as_ref().filter(|_| spot && venue.is_none()).cloned();
         let spot_decode_failures = self.control.spot_decode_failures.as_ref().filter(|_| spot && venue.is_none()).cloned();
         let mut initial = json!({"type":"route","route":route,"slot":slot,"spot":spot,"token":"pending","generation":1,"connected":false,"replacement":replacement,"applied":[]});
@@ -861,6 +1013,7 @@ impl Runtime {
                         socket.subscribe(generation, &symbols)?;
                         WorkerSocket::Binance(socket)
                     };
+                    let mut silence = PrimarySilence::default();
                     let ack_deadline=Instant::now()+Duration::from_secs(5);
                     let mut ack=false;let mut before_ack=Vec::new();
                     // Only individually ACKed native quotes enter this buffer.
@@ -919,6 +1072,9 @@ impl Runtime {
                                 socket.receive_timeout()
                             }
                         }?;
+                        if let Some(counts) = probes.as_ref().filter(|_| ack) {
+                            silence.observe(&received_frame, &mut socket, counts, &worker_stop)?;
+                        }
                         match received_frame {
                             Reception::Idle=>continue,
                             Reception::Event(mut event)=>match event["type"].as_str() {
