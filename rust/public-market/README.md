@@ -214,6 +214,15 @@ probe timeout or send failure, and Worker covers other worker retries.
 Normal rotation, shutdown and spot traffic do not increment these counts.
 Counts describe the failed operation. They do not identify the root cause.
 
+Use `Runtime::start_configured_with_binance_recovery` to include the
+multi-symbol Binance spot and shadow routes. This adds independent checks
+after 15 and 20 seconds of idle reads, respectively, with the same five
+second reply window. The thresholds stagger checks for simultaneous stalls.
+Each route reconnects independently. The shadow remains observational.
+`Control::shadow_probe_counts` and `Control::spot_probe_counts` report
+their own counters only when this mode is enabled. Other venues and
+single-symbol workers do not send idle probes.
+
 The configured multi-symbol recovery sessions also use an 8 KiB read
 buffer per Binance perpetual WSS socket. Only established TLS reads can
 fill the buffer. Each read observes the absolute deadline, even when
