@@ -117,6 +117,7 @@ fn validate_instruments(instruments: &SpotInstruments, valid: impl Fn(&str, &str
 pub enum Reception { Event(Value), Idle }
 
 pub(crate) enum TextDecode { Received, Failed }
+pub(crate) enum ReceiveFailure { Wire, PeerClose, Protocol }
 
 pub struct PublicSocket {
     wire: Wire,
@@ -186,35 +187,41 @@ impl PublicSocket {
         self.receive_timeout_observed(|_| {})
     }
 
-    pub(crate) fn receive_timeout_observed(&mut self, mut observe: impl FnMut(TextDecode)) -> Result<Reception> {
-        let Some(message) = self.wire.read()? else {
+    pub(crate) fn receive_timeout_observed(&mut self, observe: impl FnMut(TextDecode)) -> Result<Reception> {
+        self.receive_timeout_classified(observe).map_err(|(_, error)| error)
+    }
+    pub(crate) fn receive_timeout_classified(
+        &mut self,
+        mut observe: impl FnMut(TextDecode),
+    ) -> std::result::Result<Reception, (ReceiveFailure, String)> {
+        let Some(message) = self.wire.read().map_err(|error| (ReceiveFailure::Wire, error))? else {
             return Ok(Reception::Idle);
         };
-        let result: Result<Value>=match message {
+        let event = match message {
             Message::Text(raw)=>{
                 self.messages+=1;self.bytes+=raw.len() as u64;
                 observe(TextDecode::Received);
                 let v: Value=crate::json::binance_value(raw.as_bytes()).map_err(|error| {
                     observe(TextDecode::Failed);
-                    error.to_string()
+                    (ReceiveFailure::Protocol, error.to_string())
                 })?;
                 if let Some(id)=v.get("id").and_then(Value::as_u64) {
-                    if self.pending!=Some(id) {return Err("unknown subscription ACK".into())}
-                    if v.get("result")!=Some(&Value::Null) {return Err("subscription rejected".into())}
+                    if self.pending!=Some(id) {return Err((ReceiveFailure::Protocol, "unknown subscription ACK".into()))}
+                    if v.get("result")!=Some(&Value::Null) {return Err((ReceiveFailure::Protocol, "subscription rejected".into()))}
                     self.pending=None;return Ok(Reception::Event(json!({"type":"ack","id":id})));
                 }
                 // Move the already checked book into the envelope. Interpolating
                 // a Value in json! would serialize its entire tree again.
                 let mut event = json!({"type":"raw","payload":null});
                 event["payload"] = v;
-                Ok(event)
+                event
             },
-            Message::Ping(data)=>Ok(json!({"type":"ping","bytes":data.len()})),
-            Message::Pong(data)=>Ok(json!({"type":"pong","bytes":data.len()})),
-            Message::Close(_)=>Err("physical connection closed".into()),
-            _=>Err("unsupported public frame".into()),
+            Message::Ping(data)=>json!({"type":"ping","bytes":data.len()}),
+            Message::Pong(data)=>json!({"type":"pong","bytes":data.len()}),
+            Message::Close(_)=>return Err((ReceiveFailure::PeerClose, "physical connection closed".into())),
+            _=>return Err((ReceiveFailure::Protocol, "unsupported public frame".into())),
         };
-        Ok(Reception::Event(result?))
+        Ok(Reception::Event(event))
     }
     pub fn close(mut self) -> Result<()> {
         self.wire.close()
