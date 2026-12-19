@@ -477,21 +477,22 @@ mod foundation_runtime_tests {
     }
 }
 
-// Keep the first primary TCP connection open even after its peer stops
-// answering. An idle open socket is different from an EOF or a failed dial.
-#[test]
-fn quiet_primary_probes_before_reconnecting_only_the_unresponsive_generation() {
-    use ptk_public_market::runtime::{Endpoint, SpotProbe};
+mod retry_peers {
+    use super::*;
+    use ptk_public_market::runtime::Endpoint;
     use std::net::TcpStream;
     use tungstenite::WebSocket;
 
-    fn listen() -> (TcpListener, Endpoint) {
+    pub(super) fn listen() -> (TcpListener, Endpoint) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         (listener, Endpoint { address, uri: format!("ws://localhost:{}/ws", address.port()) })
     }
-    fn accept(listener: &TcpListener, wait: u64) -> WebSocket<TcpStream> {
+    pub(super) fn accept(listener: &TcpListener, wait: u64) -> WebSocket<TcpStream> {
+        reply(listener, wait, Value::Null)
+    }
+    pub(super) fn reply(listener: &TcpListener, wait: u64, result: Value) -> WebSocket<TcpStream> {
         let deadline = Instant::now() + Duration::from_secs(wait);
         let stream = loop {
             match listener.accept() {
@@ -509,9 +510,17 @@ fn quiet_primary_probes_before_reconnecting_only_the_unresponsive_generation() {
         let mut socket = tungstenite::accept(stream).unwrap();
         let request: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(request["method"], "SUBSCRIBE");
-        socket.send(Message::Text(json!({"result":null,"id":request["id"]}).to_string().into())).unwrap();
+        socket.send(Message::Text(json!({"result":result,"id":request["id"]}).to_string().into())).unwrap();
         socket
     }
+}
+
+// Keep the first primary TCP connection open even after its peer stops
+// answering. An idle open socket is different from an EOF or a failed dial.
+#[test]
+fn quiet_primary_probes_before_reconnecting_only_the_unresponsive_generation() {
+    use ptk_public_market::runtime::{PerpetualRetry, SpotProbe};
+    use retry_peers::{accept, listen};
     let (primary, perpetual) = listen();
     let (backup, other) = listen();
     let (spot, spot_endpoint) = listen();
@@ -572,6 +581,8 @@ fn quiet_primary_probes_before_reconnecting_only_the_unresponsive_generation() {
     }
     let counts = control.primary_probe_counts().unwrap();
     assert_eq!((counts.sent, counts.resumed, counts.timeouts, counts.send_errors), (2, 1, 1, 0));
+    assert_eq!(control.perpetual_retry_counts(PerpetualRetry::Probe), Some([1, 0]));
+    assert_eq!(control.perpetual_retry_counts(PerpetualRetry::Wire), Some([0, 0]));
     assert_eq!(runtime.accounting()["wire_raw_received"], 0);
     assert_eq!(runtime.accounting()["supplied"], 0);
     assert_eq!(runtime.accounting()["workers"], 3);
@@ -585,4 +596,56 @@ fn quiet_primary_probes_before_reconnecting_only_the_unresponsive_generation() {
     }
     runtime.shutdown().unwrap();
     assert_eq!(runtime.accounting()["workers"], 0);
+}
+
+#[test]
+fn opted_in_retries_classify_real_socket_failures_per_slot_and_exclude_shutdown() {
+    use ptk_public_market::runtime::{Control, PerpetualRetry::*, SpotProbe};
+    use retry_peers::{accept, listen, reply};
+
+    fn assert_retries(control: &Control) {
+        for (reason, expected) in [
+            (Connect, [0, 0]), (Subscribe, [1, 0]), (Wire, [0, 1]),
+            (PeerClose, [0, 1]), (Protocol, [1, 0]), (Probe, [0, 0]), (Worker, [0, 0]),
+        ] {
+            assert_eq!(control.perpetual_retry_counts(reason), Some(expected), "{reason:?}");
+        }
+    }
+
+    assert_eq!(Control::default().perpetual_retry_counts(Wire), None);
+    let (primary, perpetual) = listen();
+    let (backup, other) = listen();
+    let settings = Settings {
+        mode: "shadow".into(), session: "retry-reasons".into(), spot: perpetual.clone(), perpetual,
+        perpetual_symbols: vec!["BTCUSDT".into(), "ETHUSDT".into()],
+        spot_symbols: vec![], fixture_backup_endpoint: Some(other), fixture_wall_ms: None,
+    };
+    let mut runtime = Runtime::start_configured_with_feed_recovery(settings, Default::default(), SpotProbe::Off).unwrap();
+    let control = runtime.control();
+    let _rejected = reply(&primary, 4, json!(true));
+    let mut first_shadow = accept(&backup, 4);
+    let mut first_primary = accept(&primary, 4);
+    first_shadow.close(None).unwrap();
+    let second_shadow = accept(&backup, 4);
+    first_primary.send(Message::Text("{".into())).unwrap();
+    let _next_primary = accept(&primary, 6);
+    // A transport EOF without a WebSocket Close is a separate category.
+    drop(second_shadow);
+    let _next_shadow = accept(&backup, 6);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while runtime.accounting()["acknowledged"] != 2 {
+        runtime.recv(Duration::from_millis(25)).unwrap();
+        assert!(Instant::now() < deadline);
+    }
+    assert_retries(&control);
+    assert_eq!(runtime.accounting()["wire_raw_received"], 0);
+    assert!(runtime.accounting()["first_failure"].is_null());
+    runtime.request_handoff_shutdown().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !runtime.handoff_shutdown_ready().unwrap() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runtime.shutdown().unwrap();
+    assert_retries(&control);
 }

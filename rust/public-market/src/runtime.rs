@@ -5,7 +5,7 @@ pub mod handoff;
 mod spot_dns;
 pub use spot_dns::routable;
 use handoff::{Slot,Targets,Plan};
-use crate::transport::{PublicSocket, Reception, SpotInstruments, SpotQuote, SpotReception, SpotSocket, SpotVenue, TextDecode};
+use crate::transport::{PublicSocket, ReceiveFailure, Reception, SpotInstruments, SpotQuote, SpotReception, SpotSocket, SpotVenue, TextDecode};
 use serde::{Deserialize,Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -386,9 +386,9 @@ pub struct Control {
     pub failure_progress:Arc<Mutex<Option<FailureProgress>>>,
     spot_ingress: Option<Arc<Mutex<Option<Arc<SpotIngress>>>>>,
     spot_decode_failures: Option<Arc<AtomicU64>>,
-    primary_probes: Option<Arc<PrimaryProbes>>,
+    perpetual_diagnostics: Option<Arc<PerpetualDiagnostics>>,
 }
-impl Default for Control {fn default()->Self{Self{wake:WakeSignal::default(),physical:Arc::new(Mutex::new(BTreeMap::new())),promotion:Arc::new(Mutex::new(None)),origin:Instant::now(),fixture_wall:Arc::new(AtomicI64::new(0)),failure:Arc::new(Mutex::new(None)),failure_accounting:Arc::new(Mutex::new(None)),handoff:None,failure_progress:Arc::new(Mutex::new(None)),spot_ingress:None,spot_decode_failures:None,primary_probes:None}}}
+impl Default for Control {fn default()->Self{Self{wake:WakeSignal::default(),physical:Arc::new(Mutex::new(BTreeMap::new())),promotion:Arc::new(Mutex::new(None)),origin:Instant::now(),fixture_wall:Arc::new(AtomicI64::new(0)),failure:Arc::new(Mutex::new(None)),failure_accounting:Arc::new(Mutex::new(None)),handoff:None,failure_progress:Arc::new(Mutex::new(None)),spot_ingress:None,spot_decode_failures:None,perpetual_diagnostics:None}}}
 impl Control {pub fn clock(&self)->Clock {let mut c=clock(self.origin);let wall=self.fixture_wall.load(Ordering::Acquire);if wall!=0{c.wall_ms=wall+c.monotonic_ms;}c}}
 impl Control {
     fn spot_ingress_generation(&self, token: &str, generation: u64) -> Option<Arc<SpotIngress>> {
@@ -483,7 +483,7 @@ impl PrimarySilence {
         &mut self,
         frame: &Reception,
         socket: &mut WorkerSocket,
-        counts: &PrimaryProbes,
+        counts: &PerpetualDiagnostics,
         stop: &AtomicBool,
     ) -> Result<()> {
         if matches!(frame, Reception::Event(_)) {
@@ -522,8 +522,23 @@ impl PrimarySilence {
     }
 }
 
+/// A retry is classified at the failing operation, never by parsing an error
+/// message. Failures before subscription confirmation stay in the first two
+/// categories, regardless of what the socket received.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PerpetualRetry {
+    Connect,
+    Subscribe,
+    Wire,
+    PeerClose,
+    Protocol,
+    Probe,
+    Worker,
+}
+
 #[derive(Default)]
-struct PrimaryProbes {
+struct PerpetualDiagnostics {
+    retries: [[AtomicU64; 2]; PerpetualRetry::Worker as usize + 1],
     sent: AtomicU64,
     resumed: AtomicU64,
     timeouts: AtomicU64,
@@ -541,8 +556,15 @@ pub struct PrimaryProbeCounts {
 }
 
 impl Control {
+    /// Cumulative primary and shadow retries, including replacements in each
+    /// slot. Intentional retirement and shutdown do not schedule retries.
+    pub fn perpetual_retry_counts(&self, reason: PerpetualRetry) -> Option<[u64; 2]> {
+        let diagnostics = self.perpetual_diagnostics.as_ref()?;
+        Some(diagnostics.retries[reason as usize].each_ref().map(|n| n.load(Ordering::Relaxed)))
+    }
+
     pub fn primary_probe_counts(&self) -> Option<PrimaryProbeCounts> {
-        self.primary_probes.as_ref().map(|counts| PrimaryProbeCounts {
+        self.perpetual_diagnostics.as_ref().map(|counts| PrimaryProbeCounts {
             sent: counts.sent.load(Ordering::Relaxed),
             resumed: counts.resumed.load(Ordering::Relaxed),
             timeouts: counts.timeouts.load(Ordering::Relaxed),
@@ -1130,7 +1152,7 @@ impl Runtime {
             control.spot_decode_failures = Some(Arc::new(AtomicU64::new(0)));
         }
         if lifecycle.primary_probe {
-            control.primary_probes = Some(Arc::new(PrimaryProbes::default()));
+            control.perpetual_diagnostics = Some(Arc::new(PerpetualDiagnostics::default()));
         }
         let spot_route = if lifecycle.spot_dns { spot_dns::Route::new(&settings.spot).map(Arc::new) } else { None };
         let mut this=Self {spot_route,settings,workers:BTreeMap::new(),sender,receiver,native_spot,native_spot_generation:Arc::new(AtomicU64::new(0)),failure:control.failure.clone(),origin:control.origin,next:0,generations:BTreeMap::new(),memberships,serials:BTreeMap::new(),supplied:0,retired:0,fixture_wall,anchored:false,received:Arc::new(AtomicU64::new(0)),retired_frames:0,queue_age:AgeStats::default(),source_age:AgeStats::default(),control,recv_total:Timing::default(),channel_wait:Timing::default(),lifecycle,retiring:BTreeMap::new(),pending_targets:None,ingress_mode,ingress_credits:if ingress_mode==IngressMode::V2{Some(IngressCredits::new())}else{None}};
@@ -1158,8 +1180,8 @@ impl Runtime {
         let stop=Arc::new(AtomicBool::new(false));let worker_stop=stop.clone();let failure=self.failure.clone();let sender=self.sender.clone();
         let origin=self.origin;let fixture_wall=self.fixture_wall.clone();let received=self.received.clone();let id=route.clone();let session=self.settings.session.clone();
         let physical=self.control.physical.clone();let wake=self.control.wake.clone();
-        let probes = self.control.primary_probes.as_ref()
-            .filter(|_| !spot && slot == 0 && symbols.len() > 1).cloned();
+        let diagnostics = self.control.perpetual_diagnostics.as_ref()
+            .filter(|_| !spot && slot < 2).cloned();
         let spot_observer = self.control.spot_ingress.as_ref().filter(|_| spot && venue.is_none()).cloned();
         let spot_decode_failures = self.control.spot_decode_failures.as_ref().filter(|_| spot && venue.is_none()).cloned();
         let mut initial = json!({"type":"route","route":route,"slot":slot,"spot":spot,"token":"pending","generation":1,"connected":false,"replacement":replacement,"applied":[]});
@@ -1169,6 +1191,7 @@ impl Runtime {
         let recovery=self.lifecycle.recovery;
         let ingress=WorkerIngress{mode:self.ingress_mode,credits:self.ingress_credits.clone(),stop:worker_stop.clone()};
         let join=thread::Builder::new().name(route.clone()).spawn(move||{
+            let probes = diagnostics.as_deref().filter(|_| slot == 0 && symbols.len() > 1);
             let mut generation=0;let mut recovery=Recovery::new(recovery);let mut exit=WorkerExit::default();
             while !worker_stop.load(Ordering::Acquire) {
                 if failure.lock().map_or(true,|f|f.is_some()){break}
@@ -1206,6 +1229,7 @@ impl Runtime {
                 };
                 let mut dialed = None;
                 let mut unqualified=0usize;
+                let mut retry = PerpetualRetry::Connect;
                 let attempt=(||->Result<()> {
                     let mut socket = if let (Some(venue), Some(subscription)) = (venue, &subscription) {
                         let socket = SpotSocket::connect(venue, endpoint.address, &endpoint.uri, &subscription.instruments)?;
@@ -1220,6 +1244,7 @@ impl Runtime {
                             PublicSocket::connect(endpoint.address, &endpoint.uri)?
                         };
                         recovery.opened(origin.elapsed().as_millis() as u64);
+                        retry = PerpetualRetry::Subscribe;
                         socket.subscribe(generation, &symbols)?;
                         WorkerSocket::Binance(socket)
                     };
@@ -1278,12 +1303,22 @@ impl Runtime {
                                     TextDecode::Received => text_received_ns = u64::try_from(origin.elapsed().as_nanos()).ok(),
                                     TextDecode::Failed => { failures.fetch_add(1, Ordering::Relaxed); }
                                 })
+                            } else if diagnostics.is_some() && ack {
+                                socket.receive_timeout_classified(|_| {}).map_err(|(kind, error)| {
+                                    retry = match kind {
+                                        ReceiveFailure::Wire => PerpetualRetry::Wire,
+                                        ReceiveFailure::PeerClose => PerpetualRetry::PeerClose,
+                                        ReceiveFailure::Protocol => PerpetualRetry::Protocol,
+                                    };
+                                    error
+                                })
                             } else {
                                 socket.receive_timeout()
                             }
                         }?;
-                        if let Some(counts) = probes.as_ref().filter(|_| ack) {
-                            silence.observe(&received_frame, &mut socket, counts, &worker_stop)?;
+                        if let Some(counts) = probes.filter(|_| ack) {
+                            silence.observe(&received_frame, &mut socket, counts, &worker_stop)
+                                .inspect_err(|_| retry = PerpetualRetry::Probe)?;
                         }
                         match received_frame {
                             Reception::Idle=>continue,
@@ -1293,6 +1328,7 @@ impl Runtime {
                                         route.acknowledged(address)?;
                                     }
                                     ack=true;
+                                    retry = PerpetualRetry::Worker;
                                     {let mut states=physical.lock().map_err(|_|"physical truth poisoned")?;let state=states.get_mut(&id).ok_or("retired physical owner")?;state["token"]=json!(token);state["generation"]=json!(generation);state["connected"]=json!(true);state["applied"]=json!(symbols);
                                         if let Some(mut observer) = spot_observer.as_ref().and_then(|observer| observer.lock().ok()) {
                                             *observer = spot_ingress.clone();
@@ -1359,8 +1395,10 @@ impl Runtime {
                 if offer_route_event(Event::Disconnected{route:id.clone(),generation},None)!=OfferResult::Sent {break}
                 if worker_stop.load(Ordering::Acquire)||failure.lock().map_or(true,|f|f.is_some()){break}
                 // Subscription or parse uncertainty cannot resume the same physical generation.
-                let _=attempt;
                 let jitter=match public_jitter(recovery.policy.spread()){Ok(jitter)=>jitter,Err(error)=>{fail_notified(&failure,&wake,error);break}};
+                if let Some(counts) = diagnostics.as_ref().filter(|_| attempt.is_err()) {
+                    counts.retries[retry as usize][slot as usize].fetch_add(1, Ordering::Relaxed);
+                }
                 let delay=recovery.retry_delay(origin.elapsed().as_millis() as u64,jitter);
                 if !retry_wait(&worker_stop,&failure,delay){break}
             }

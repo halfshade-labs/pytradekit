@@ -188,7 +188,7 @@ Normal generation, backoff, ingress and freshness checks continue to apply.
 
 ### Quiet perpetual connections
 
-The configured live opt-in \`Runtime::start_configured_with_feed_recovery\`
+The configured live opt-in `Runtime::start_configured_with_feed_recovery`
 retains spot DNS recovery. For a shadow-mode cohort of at least two symbols
 it also checks acknowledged Binance perpetual slot zero, including a new
 slot-zero replacement. Unchanged clients, slot one and spot do not probe.
@@ -200,9 +200,19 @@ through the existing generation, backoff and resubscription path. Time spent
 waiting to offer a frame does not start an idle timer. A Pong never enters
 the quote queue. Existing subscription, freshness and promotion checks apply.
 
-\`Control::primary_probe_counts\` returns cumulative sent, resumed, timeout
+`Control::primary_probe_counts` returns cumulative sent, resumed, timeout
 and send-error counts for the opted-in shadow session. Resumed means inbound
 transport activity. Use the delivery counters to assess quote availability.
+
+`Control::perpetual_retry_counts` returns the cumulative primary and shadow
+retry counts for a given `PerpetualRetry` in the same opted-in session.
+Each slot includes replacements. Connect covers opening the socket and
+Subscribe covers the subscription through its ACK. After ACK, Wire covers
+socket or WebSocket framing errors, PeerClose records actual Close messages,
+Protocol covers invalid payloads or unexpected ACKs, Probe covers an idle
+probe timeout or send failure, and Worker covers other worker retries.
+Normal rotation, shutdown and spot traffic do not increment these counts.
+Counts describe the failed operation. They do not identify the root cause.
 
 ### Direct perpetual delivery
 
