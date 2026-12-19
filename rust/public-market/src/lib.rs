@@ -383,7 +383,18 @@ impl Selector {
     fn qualified(&self, route: &Route, s: &str, clock: Clock, primary: bool) -> bool {
         let Some(v)=route.quotes.get(s) else { return false };
         let high=if primary { &self.primary } else { &self.observed };
-        self.current_route(route,v) && v["_ptk_membership_version"].as_u64()==self.members.get(s).copied() && fresh(v,clock) && high.get(s).is_none_or(|h|update(v)>=update(h) && source(v)>=source(h) && (update(v)!=update(h)||fingerprint(v,h)))
+        self.current_route(route, v)
+            && v["_ptk_membership_version"].as_u64() == self.members.get(s).copied()
+            && fresh(v, clock)
+            && high.get(s).is_none_or(|h| {
+                // A shared immutable payload proves equality only after all
+                // route, membership and clock checks have passed.
+                if Arc::ptr_eq(&v.value, &h.value) { return true }
+                let sequence = update(v);
+                let current = update(h);
+                sequence >= current && source(v) >= source(h)
+                    && (sequence != current || fingerprint(v, h))
+            })
     }
     fn unavailable(&mut self,s: &str) {
         if self.available.get(s)==Some(&true) && !self.gap_fenced.contains(s) { self.epoch(s); }
@@ -408,34 +419,74 @@ impl Selector {
         }
         #[cfg(test)] self.selection_calls.push((clock.wall_ms,clock.monotonic_ms,publish,scope.map(str::to_owned)));
         if self.stopped { return }
-        let symbols: Vec<_>=self.targets.iter().filter(|s|scope.is_none_or(|scope|scope==s.as_str())).cloned().collect();
-        for s in symbols {
-            let candidates: Vec<_>=self.routes.iter().enumerate().filter(|(_,r)|self.contributes(r) && self.qualified(r,&s,clock,self.mode=="shadow")).map(|(i,_)|i).collect();
-            let preferred=candidates.iter().find(|i|self.selected.get(&s)==Some(&self.routes[**i].route)).copied();
-            let chosen=preferred.or_else(||candidates.iter().rev().copied().max_by_key(|i| update(&self.routes[*i].quotes[&s])));
-            let Some(i)=chosen else { self.unavailable(&s); continue };
-            let route=&self.routes[i];
-            let quote=&route.quotes[&s];
-            let Some(expiry) = coverage_expiry(quote, clock) else {
-                self.unavailable(&s);
-                self.reject("timestamp");
-                continue;
-            };
-            let (route_id,serial,sequence)=(route.route.clone(),route.serial,update(quote));
-            self.selected.insert(s.clone(),route_id.clone()); self.set_available(&s, true); self.gap_fenced.remove(&s);
-            self.coverage.entry(s.clone()).and_modify(|v|*v=(*v).max(expiry)).or_insert(expiry);
-            if !publish { continue }
-            let high=self.staged.get(&s).or_else(||self.enqueued.get(&s));
-            if high.is_some_and(|h|sequence<=update(h)) { continue }
-            #[cfg(test)] {self.selection_quote_clones+=1;}
-            self.staged.insert(s.clone(),self.routes[i].quotes[&s].share());
-            if self.outbox.len()>=CAPACITY*3 { self.delivery_drops+=1; self.epoch(&s); self.reject("delivery_outbox_full"); continue }
-            #[cfg(test)] {self.selection_quote_clones+=1;}
-            let mut frame=self.routes[i].quotes[&s].owned();
-            frame["_ptk_logical_feed_id"]=json!(self.stream); frame["_ptk_symbol_epoch"]=json!(self.epochs[&s]);
-            frame["_ptk_physical_route"]=json!(route_id); frame["_ptk_ingress_serial"]=json!(serial);
-            self.outbox.push_back(frame);
+        if let Some(symbol) = scope {
+            if self.targets.contains(symbol) {
+                self.select_symbol(clock, publish, symbol);
+            }
+        } else {
+            let symbols: Vec<_> = self.targets.iter().cloned().collect();
+            for symbol in symbols {
+                self.select_symbol(clock, publish, &symbol);
+            }
         }
+    }
+    fn select_symbol(&mut self, clock: Clock, publish: bool, s: &str) {
+        let current = self.selected.get(s);
+        let mut chosen = None;
+        for (index, route) in self.routes.iter().enumerate() {
+            if !self.contributes(route) || !self.qualified(route, s, clock, self.mode == "shadow") {
+                continue;
+            }
+            // An eligible owner wins outright. Otherwise keep the first
+            // physical route at the greatest update sequence, including ties.
+            let sequence = update(&route.quotes[s]);
+            if current == Some(&route.route) {
+                chosen = Some((index, sequence));
+                break;
+            }
+            if chosen.is_none_or(|(_, best)| sequence > best) {
+                chosen = Some((index, sequence));
+            }
+        }
+        let Some((index, sequence)) = chosen else {
+            self.unavailable(s);
+            return;
+        };
+        let route = &self.routes[index];
+        let Some(expiry) = coverage_expiry(&route.quotes[s], clock) else {
+            self.unavailable(s);
+            self.reject("timestamp");
+            return;
+        };
+        if current != Some(&route.route) {
+            self.selected.insert(s.to_owned(), route.route.clone());
+        }
+        self.set_available(s, true);
+        self.gap_fenced.remove(s);
+        if let Some(until) = self.coverage.get_mut(s) {
+            *until = (*until).max(expiry);
+        } else {
+            self.coverage.insert(s.to_owned(), expiry);
+        }
+        if !publish { return }
+        let high = self.staged.get(s).or_else(|| self.enqueued.get(s));
+        if high.is_some_and(|h| sequence <= update(h)) { return }
+        let route = &self.routes[index];
+        #[cfg(test)] { self.selection_quote_clones += 1; }
+        self.staged.insert(s.to_owned(), route.quotes[s].share());
+        if self.outbox.len() >= CAPACITY * 3 {
+            self.delivery_drops += 1;
+            self.epoch(s);
+            self.reject("delivery_outbox_full");
+            return;
+        }
+        #[cfg(test)] { self.selection_quote_clones += 1; }
+        let mut frame = route.quotes[s].owned();
+        frame["_ptk_logical_feed_id"] = json!(self.stream);
+        frame["_ptk_symbol_epoch"] = json!(self.epochs[s]);
+        frame["_ptk_physical_route"] = json!(route.route);
+        frame["_ptk_ingress_serial"] = json!(route.serial);
+        self.outbox.push_back(frame);
     }
     #[cfg(test)]
     fn select_eager_reference(&mut self, clock: Clock, publish: bool, scope: Option<&str>) {
@@ -1200,6 +1251,77 @@ mod selection_snapshot_tests {
             assert_eq!(owned.first_failure.as_deref(),Some("invalid route identity"));
         }
     }
+    #[test]
+    fn shared_highwater_still_requires_current_membership_route_and_freshness() {
+        for mode in ["single", "shadow", "redundant"] {
+            let (mut reference, mut selector, symbols) = selected_quote_pair(mode, 1);
+            let s = &symbols[0];
+            action(&mut reference, &mut selector, raw("r0", "t0", 1, s, 7, 1, 0, 0));
+            action(&mut reference, &mut selector, poll(0));
+            let quote = selector.routes[0].quotes[s].share();
+            let primary = mode == "shadow";
+            let high = if primary { &selector.primary[s] } else { &selector.observed[s] };
+            assert!(Arc::ptr_eq(&high.value, &quote.value));
+            let valid = |x: &Selector, ms| x.qualified(
+                &x.routes[0], s, Clock { wall_ms: 1800000000000 + ms, monotonic_ms: ms }, primary,
+            );
+            assert!(valid(&selector, 1000));
+            assert!(!valid(&selector, 1001));
+            selector.routes[0].connected = false;
+            assert!(!valid(&selector, 0));
+            selector.routes[0].connected = true;
+            selector.routes[0].generation += 1;
+            assert!(!valid(&selector, 0));
+            selector.routes[0].generation -= 1;
+            selector.members.insert(s.clone(), 2);
+            assert!(!valid(&selector, 0));
+            selector.members.insert(s.clone(), 1);
+            // An equal but separately allocated highwater is valid. Different
+            // data at the same sequence or a later highwater must still reject.
+            for (key, value, expected) in [
+                ("u", json!(7), true), ("a", json!("120"), false),
+                ("u", json!(8), false), ("E", json!(1800000000001_i64), false),
+            ] {
+                let mut separate = quote.owned();
+                separate[key] = value;
+                let map = if primary { &mut selector.primary } else { &mut selector.observed };
+                map.insert(s.clone(), ImmutableQuote::new(separate));
+                assert_eq!(valid(&selector, 0), expected, "{mode} {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_selection_keeps_a_qualified_owner_then_breaks_ties_in_route_order() {
+        let (mut reference, mut selector, symbols) = selected_quote_pair("redundant", 2);
+        let symbol = &symbols[0];
+        action(&mut reference, &mut selector, route("r2", 1, "t2", 1, true, &symbols));
+        for (id, token) in [("r0", "t0"), ("r1", "t1"), ("r2", "t2")] {
+            action(&mut reference, &mut selector, raw(id, token, 1, symbol, 7, 1, 0, 0));
+        }
+        action(&mut reference, &mut selector, poll(0));
+        let clock = Clock { wall_ms: 1800000000000, monotonic_ms: 0 };
+        for x in [&mut reference, &mut selector] {
+            x.selected.insert(symbol.clone(), "r2".into());
+        }
+        select_pair(&mut reference, &mut selector, clock, false, Some(symbol));
+        assert_eq!(selector.selected[symbol], "r2");
+        for x in [&mut reference, &mut selector] {
+            x.routes[2].connected = false;
+        }
+        select_pair(&mut reference, &mut selector, clock, false, Some(symbol));
+        assert_eq!(selector.selected[symbol], "r0");
+        let revision = selector.reset_revision;
+        select_pair(&mut reference, &mut selector, clock, true, Some("NOTATARGET"));
+        assert!(!selector.available.contains_key("NOTATARGET"));
+        assert_eq!(selector.reset_revision, revision);
+        action(&mut reference, &mut selector, raw("r1", "t1", 1, symbol, 8, 1, 0, 1));
+        let pending = action(&mut reference, &mut selector, poll(1));
+        assert_eq!(pending.frames.len(), 1);
+        assert_eq!(pending.frames[0]["_ptk_physical_route"], "r1");
+        assert_eq!(pending.frames[0]["u"], 8);
+    }
+
     #[test]
     fn selected_quote_borrowed_matches_eager_transitions() {
         for mode in ["shadow","redundant"] {
