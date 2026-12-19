@@ -260,6 +260,39 @@ impl Selector {
         if let Some(failure)=&self.first_failure{return Err(failure.clone())}
         let result=self.apply_core(action);self.retain_failure(result)
     }
+    /// Same clock, retirement, selection and failure latch as compact Gate.
+    /// Only the caller retains ownership of the original raw quote.
+    pub fn gate_compact(&mut self, frame: &Value, clock: Clock) -> Result<bool> {
+        if let Some(failure) = &self.first_failure {
+            return Err(failure.clone());
+        }
+        let result = if !self.started || self.stopped {
+            Err("selector unconfigured or stopped".into())
+        } else {
+            self.gate_frame(frame, clock)
+        };
+        self.retain_failure(result)
+    }
+
+    fn gate_frame(&mut self, frame: &Value, clock: Clock) -> Result<bool> {
+        self.set_clock(clock)?;
+        let symbol = text(frame, "s").ok_or("invalid gate symbol")?;
+        self.qualify()?;
+        self.select(clock, false, Some(symbol));
+        let valid = self.delivery_current(frame, clock);
+        if valid {
+            let sequence = update(frame);
+            if let Some(gate) = self.gated.get_mut(symbol) {
+                *gate = (*gate).max(sequence);
+            } else {
+                self.gated.insert(symbol.to_owned(), (-1).max(sequence));
+            }
+        } else if self.retire_transition(frame) {
+            self.delivery_drops += 1;
+        }
+        Ok(valid)
+    }
+
     pub fn route_ids(&self)->impl Iterator<Item=&str> {self.routes.iter().map(|r|r.route.as_str())}
     /// Same Route action validation/transitions, without diagnostic projection.
     pub fn apply_route_control(&mut self,control:RouteControl)->Result<()> {
@@ -583,7 +616,10 @@ impl Selector {
                         }
                         frames=self.flush(clock,output_capacity);"poll"},
                     Action::Snapshot{clock}=>{self.set_clock(clock)?;self.qualify()?;self.select(clock,false,None);"snapshot"},
-                    Action::Gate{frame,clock}=>{self.set_clock(clock)?;let s=text(&frame,"s").ok_or("invalid gate symbol")?.to_owned();self.qualify()?;self.select(clock,false,Some(&s));let valid=self.delivery_current(&frame,clock);if valid {let gate=self.gated.entry(s).or_insert(-1);*gate=(*gate).max(update(&frame));}else if self.retire_transition(&frame){self.delivery_drops+=1;} accepted=Some(valid);"gate"},
+                    Action::Gate { frame, clock } => {
+                        accepted = Some(self.gate_frame(&frame, clock)?);
+                        "gate"
+                    },
                     Action::Gap{route}=>{let i=self.routes.iter().position(|r|r.route==route).ok_or("unknown route")?;self.routes[i].serial+=1;self.ingress_drops+=1;"gap"},
                     Action::Retire{route}=>{self.retire_route(&route)?;"retire"},
                     Action::Close=>{self.stopped=true;for s in self.targets.clone(){self.unavailable(&s);}self.delivery_drops+=self.outbox.len() as u64;self.outbox.clear();self.routes.clear();"close"},
@@ -712,6 +748,119 @@ mod selection_snapshot_tests {
         if mode!="single" {action(&mut eager,&mut borrowed,route("r1",1,"t1",1,false,&symbols));}
         (eager,borrowed,symbols)
     }
+    // Keep the previous owned Gate implementation independent of the borrowed path.
+    fn reference_gate(selector: &mut Selector, frame: Value, clock: Clock) -> Result<bool> {
+        if let Some(error) = &selector.first_failure {
+            return Err(error.clone());
+        }
+        let outcome = (|| {
+            if !selector.started || selector.stopped {
+                return Err("selector unconfigured or stopped".into());
+            }
+            selector.set_clock(clock)?;
+            let symbol = text(&frame, "s").ok_or("invalid gate symbol")?.to_owned();
+            selector.qualify()?;
+            selector.select(clock, false, Some(&symbol));
+            let valid = selector.delivery_current(&frame, clock);
+            if valid {
+                let gate = selector.gated.entry(symbol).or_insert(-1);
+                *gate = (*gate).max(update(&frame));
+            } else if selector.retire_transition(&frame) {
+                selector.delivery_drops += 1;
+            }
+            Ok(valid)
+        })();
+        selector.retain_failure(outcome)
+    }
+
+    fn check_gate(pair: (&mut Selector, &mut Selector), frame: &Value, mono: i64) -> Result<bool> {
+        let (owned, borrowed) = pair;
+        let clock = Clock {
+            wall_ms: 1800000000000 + mono,
+            monotonic_ms: mono,
+        };
+        let expected = reference_gate(owned, frame.clone(), clock);
+        let outcome = borrowed.gate_compact(frame, clock);
+        assert_eq!(outcome, expected);
+        same(owned, borrowed);
+        assert_eq!(owned.gated, borrowed.gated);
+        assert_eq!(owned.delivery_drops, borrowed.delivery_drops);
+        outcome
+    }
+
+    #[test]
+    fn borrowed_gate_preserves_selection_retirement_and_pending_work() {
+        for mode in ["single", "shadow", "redundant"] {
+            for scenario in ["valid", "expired", "old_epoch", "token", "gap", "pending"] {
+                let (mut left, mut right, symbols) = poll_state_pair(mode, 2);
+                let symbol = &symbols[0];
+                action(
+                    &mut left,
+                    &mut right,
+                    raw("r0", "t0", 1, symbol, 5, 1, 0, 0),
+                );
+                let mut frame = action(&mut left, &mut right, poll(0)).frames.pop().unwrap();
+                match scenario {
+                    "old_epoch" => frame["_ptk_symbol_epoch"] = json!(u64::MAX),
+                    "token" => frame["_ptk_connection_id"] = json!("wrong"),
+                    "gap" => {
+                        action(&mut left, &mut right, json!({"type":"gap", "route":"r0"}));
+                    }
+                    "pending" => {
+                        action(
+                            &mut left,
+                            &mut right,
+                            raw("r0", "t0", 1, &symbols[1], 6, 1, 0, 1),
+                        );
+                    }
+                    _ => {}
+                }
+                let original = frame.clone();
+                let now = if scenario == "expired" { AGE + 1 } else { 1 };
+                let valid = check_gate((&mut left, &mut right), &frame, now).unwrap();
+                assert_eq!(
+                    valid,
+                    matches!(scenario, "valid" | "pending"),
+                    "{mode} {scenario}"
+                );
+                check_gate((&mut left, &mut right), &frame, now).unwrap();
+                action(&mut left, &mut right, poll(now + 20));
+                assert_eq!(frame, original);
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_gate_latches_the_original_failure_and_refuses_reentry() {
+        for scenario in ["unconfigured", "stopped", "clock", "missing_symbol"] {
+            let (mut left, mut right, symbols) = poll_state_pair("shadow", 1);
+            let mut frame = json!({"s": symbols[0]});
+            match scenario {
+                "unconfigured" => {
+                    left = Selector::default();
+                    right = Selector::default();
+                }
+                "stopped" => {
+                    action(&mut left, &mut right, json!({"type":"close"}));
+                }
+                "clock" => {
+                    action(&mut left, &mut right, poll(2));
+                }
+                "missing_symbol" => frame = Value::Null,
+                _ => unreachable!(),
+            }
+            let first = check_gate((&mut left, &mut right), &frame, 1).unwrap_err();
+            assert_eq!(
+                check_gate((&mut left, &mut right), &frame, 5).unwrap_err(),
+                first
+            );
+            let retry = || serde_json::from_value(poll(6)).unwrap();
+            assert_eq!(right.apply_compact(retry()).unwrap_err(), first);
+            assert_eq!(left.apply_compact(retry()).unwrap_err(), first);
+            same(&left, &right);
+        }
+    }
+
     fn selected_quote_pair(mode:&str,count:usize)->(Selector,Selector,Vec<String>) {
         let (mut eager,borrowed,symbols)=poll_state_pair(mode,count);
         eager.reference_eager_poll=false;eager.reference_eager_select=true;

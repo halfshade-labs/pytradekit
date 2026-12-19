@@ -574,6 +574,216 @@ fn primary_silence_uses_consecutive_idle_reads_and_one_outstanding_ping() {
     assert_eq!(quiet.idle(later + PRIMARY_IDLE + PRIMARY_REPLY), Reconnect);
 }
 
+/// A receive returns the existing generated rows or one ordinary perpetual
+/// frame. Special JSON shapes retain their historical generated interpretation.
+pub enum Received {
+    Rows(Vec<Value>),
+    Perpetual(CapturedFrame),
+}
+
+/// Created only from checked runtime frames. Its serialization is the
+/// exact generated feed row used for recording and byte limits. No
+/// Deserialize implementation or constructor is exposed to input streams.
+#[derive(Serialize)]
+pub struct CapturedFrame {
+    action: CapturedAction,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+#[derive(Serialize)]
+struct CapturedAction {
+    ingress_clock: CaptureClock,
+    membership: u64,
+    monotonic_ms: i64,
+    payload: Value,
+    route: String,
+    serial: u64,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    wall_ms: i64,
+}
+
+#[derive(Serialize)]
+struct CaptureClock {
+    monotonic_ms: i64,
+    wall_ms: i64,
+}
+
+/// Flat payloads can move through the tagged JSON envelopes unchanged.
+/// Nested and reserved keys must retain serde_json's original semantics.
+pub fn can_move_captured_payload(payload: &Value) -> bool {
+    payload.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .all(|(key, value)| !key.starts_with('$') && !value.is_array() && !value.is_object())
+    })
+}
+
+impl CapturedFrame {
+    fn into_batch(self, mut preceding: Vec<Value>) -> Received {
+        if preceding.is_empty() && can_move_captured_payload(&self.action.payload) {
+            Received::Perpetual(self)
+        } else {
+            preceding.push(self.into_row());
+            Received::Rows(preceding)
+        }
+    }
+
+    fn new(
+        route: String,
+        payload: Value,
+        membership: u64,
+        serial: u64,
+        clock: Clock,
+        ingress: Clock,
+    ) -> Self {
+        Self {
+            kind: "feed",
+            action: CapturedAction {
+                kind: "raw_captured",
+                route,
+                payload,
+                membership,
+                serial,
+                wall_ms: clock.wall_ms,
+                monotonic_ms: clock.monotonic_ms,
+                ingress_clock: CaptureClock {
+                    wall_ms: ingress.wall_ms,
+                    monotonic_ms: ingress.monotonic_ms,
+                },
+            },
+        }
+    }
+    pub fn clock(&self) -> Clock {
+        Clock {
+            wall_ms: self.action.wall_ms,
+            monotonic_ms: self.action.monotonic_ms,
+        }
+    }
+    pub fn into_action(self) -> crate::Action {
+        let clock = self.clock();
+        let a = self.action;
+        crate::Action::RawCaptured {
+            route: a.route,
+            payload: a.payload,
+            membership: a.membership,
+            serial: a.serial,
+            clock,
+            ingress_clock: Clock {
+                wall_ms: a.ingress_clock.wall_ms,
+                monotonic_ms: a.ingress_clock.monotonic_ms,
+            },
+        }
+    }
+    // Serialize only the envelope. Passing special payload keys through
+    // to_value a second time could change their interpretation.
+    pub fn into_row(mut self) -> Value {
+        let payload = self.action.payload.take();
+        let mut row = json!(self);
+        row["action"]["payload"] = payload;
+        row
+    }
+}
+
+#[cfg(test)]
+mod captured_frame_tests {
+    use super::*;
+
+    fn frame(payload: Value) -> CapturedFrame {
+        CapturedFrame::new(
+            "route-α\n\"0".into(),
+            payload,
+            u64::MAX,
+            42,
+            Clock {
+                wall_ms: 1800000000000,
+                monotonic_ms: 234,
+            },
+            Clock {
+                wall_ms: 1799999999987,
+                monotonic_ms: 221,
+            },
+        )
+    }
+
+    #[test]
+    fn native_capture_matches_the_generated_envelope_and_owned_action() {
+        let book = json!({"s":"ETHUSDT", "E":1799999999986_i64, "u":12,
+            "b":"100.000000000000001","a":"101.25","B":"001.0","A":"2",
+            "note":"a\t\n漢字","flag":true,"extra":null});
+        assert!(can_move_captured_payload(&book));
+        let expected = json!({"type":"feed","action":{"type":"raw_captured",
+            "route":"route-α\n\"0","membership":u64::MAX,"serial":42,
+            "wall_ms":1800000000000_i64,"monotonic_ms":234,"payload":book,
+            "ingress_clock":{"wall_ms":1799999999987_i64,"monotonic_ms":221}}});
+        let captured = frame(book.clone());
+        assert_eq!(
+            serde_json::to_vec(&captured).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert_eq!(captured.into_row(), expected);
+        let original = book["b"].as_str().unwrap().as_ptr();
+        let captured = frame(book);
+        let sampled = captured.clock();
+        let crate::Action::RawCaptured {
+            route,
+            payload,
+            membership,
+            serial,
+            clock,
+            ingress_clock,
+        } = captured.into_action()
+        else {
+            panic!("lost captured frame")
+        };
+        assert_eq!(payload["b"].as_str().unwrap().as_ptr(), original);
+        assert_eq!(payload, expected["action"]["payload"]);
+        assert_eq!(route, "route-α\n\"0");
+        assert_eq!((membership, serial), (u64::MAX, 42));
+        assert_eq!(
+            (sampled.wall_ms, sampled.monotonic_ms),
+            (clock.wall_ms, clock.monotonic_ms)
+        );
+        assert_eq!((clock.wall_ms, clock.monotonic_ms), (1800000000000, 234));
+        assert_eq!(
+            (ingress_clock.wall_ms, ingress_clock.monotonic_ms),
+            (1799999999987, 221)
+        );
+    }
+
+    #[test]
+    fn special_payloads_retain_original_values_and_fall_back_to_generated_rows() {
+        for payload in [
+            Value::Null,
+            json!([]),
+            json!(false),
+            json!({"s":"X","extra":[]}),
+            json!({"e":{"event":"bookTicker"}}),
+            json!({"$serde_json::private::RawValue":"1"}),
+            json!({"$serde_json::private::Number":"1"}),
+            json!({"$anything":true}),
+        ] {
+            assert!(!can_move_captured_payload(&payload));
+            let Received::Rows(rows) = frame(payload.clone()).into_batch(Vec::new()) else {
+                panic!("unexpected typed capture");
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["action"]["payload"], payload);
+        }
+        let plain = json!({"s":"ETHUSDT","b":"1"});
+        assert!(matches!(
+            frame(plain.clone()).into_batch(Vec::new()),
+            Received::Perpetual(_)
+        ));
+        let prior = json!({"type":"feed","action":{"type":"route"}});
+        let Received::Rows(rows) = frame(plain.clone()).into_batch(vec![prior.clone()]) else {
+            panic!("lost preceding control");
+        };
+        assert_eq!(rows, [prior, frame(plain).into_row()]);
+    }
+}
+
 pub struct Runtime {
     spot_route: Option<Arc<spot_dns::Route>>,
     settings:Settings, workers:BTreeMap<String,Worker>, sender:SyncSender<Event>, receiver:Receiver<Event>,
@@ -1344,10 +1554,24 @@ impl Runtime {
         self.retired+=1;self.generations.remove(route);self.serials.remove(route);
         Ok(if worker.spot {vec![spot_route_row(&worker,false,&self.settings.spot_symbols,&self.native_spot)]}else if worker.generation>0 {vec![json!({"type":"feed","action":{"type":"retire","route":route}})]}else{vec![]})
     }
-    pub fn recv(&mut self,timeout:Duration)->Result<Vec<Value>> {
-        let start=Instant::now();let result=self.recv_inner(timeout);self.recv_total.record(start);result
+    pub fn recv(&mut self, timeout: Duration) -> Result<Vec<Value>> {
+        let start = Instant::now();
+        let result = self.recv_inner(timeout).map(|batch| match batch {
+            Received::Rows(rows) => rows,
+            Received::Perpetual(frame) => vec![frame.into_row()],
+        });
+        self.recv_total.record(start);
+        result
     }
-    fn recv_inner(&mut self,timeout:Duration)->Result<Vec<Value>> {
+    /// Preserve receive, worker validation and accounting order. Only the
+    /// in-process representation of a single flat perpetual frame differs.
+    pub fn recv_native(&mut self, timeout: Duration) -> Result<Received> {
+        let start = Instant::now();
+        let result = self.recv_inner(timeout);
+        self.recv_total.record(start);
+        result
+    }
+    fn recv_inner(&mut self, timeout: Duration) -> Result<Received> {
         if let Some(error)=self.failure.lock().map_err(|_|"native failure lock poisoned")?.clone(){return Err(error)}
         self.reap_ready()?;
         let now=self.origin.elapsed().as_millis() as u64;
@@ -1366,33 +1590,33 @@ impl Runtime {
                         // Serialize qualification and the stop commit with
                         // worker truth updates; detached ownership never joins here.
                         let truth=self.control.physical.lock().map_err(|_|"physical truth poisoned")?;
-                        if !truth.get(&route).is_some_and(|state|promotion_current(worker,state,&self.settings.perpetual_symbols)){return Ok(vec![])}
+                        if !truth.get(&route).is_some_and(|state|promotion_current(worker,state,&self.settings.perpetual_symbols)){return Ok(Received::Rows(vec![]))}
                         if let Some(old)=old.as_ref().and_then(|route|self.workers.get(route)){commit_promotion_stop(&truth,old.stop.as_ref());}
                     }
                     let mut rows=Vec::new();if let Some(old)=old{rows.extend(self.detach_handoff(vec![old])?);}
                     let worker=self.workers.get_mut(&route).unwrap();worker.replacement=false;worker.due_ms=self.lifecycle.rotation.promoted_due(now);
                     self.control.physical.lock().map_err(|_|"physical truth poisoned")?.get_mut(&route).ok_or("missing physical replacement")?["replacement"]=json!(false);
-                    rows.push(json!({"type":"feed","action":{"type":"route","route":route,"slot":slot,"token":worker.token,"generation":worker.generation,"connected":worker.connected,"replacement":false,"applied":self.settings.perpetual_symbols}}));return Ok(rows)
+                    rows.push(json!({"type":"feed","action":{"type":"route","route":route,"slot":slot,"token":worker.token,"generation":worker.generation,"connected":worker.connected,"replacement":false,"applied":self.settings.perpetual_symbols}}));return Ok(Received::Rows(rows))
                 }
             }
         }
         if let Some((route,slot))=self.workers.iter().find(|(_,w)|w.replacement&&self.lifecycle.rotation.expired(w.created_ms,now)).map(|(id,w)|(id.clone(),w.slot)){
-            let rows=self.detach_handoff(vec![route])?;if let Some(old)=self.workers.values_mut().find(|w|!w.spot&&!w.replacement&&w.slot==slot){old.due_ms=self.lifecycle.rotation.retry_due(now);}return Ok(rows)
+            let rows=self.detach_handoff(vec![route])?;if let Some(old)=self.workers.values_mut().find(|w|!w.spot&&!w.replacement&&w.slot==slot){old.due_ms=self.lifecycle.rotation.retry_due(now);}return Ok(Received::Rows(rows))
         }
         if self.retiring.is_empty()&&self.settings.mode!="single"&&!self.settings.perpetual_symbols.is_empty()&&!self.workers.values().any(|w|w.replacement){
             if let Some(slot)=self.workers.values().filter(|w|!w.spot&&!w.replacement&&self.lifecycle.rotation.due(w.due_ms,now)).min_by_key(|w|w.due_ms).map(|w|w.slot){self.rotate(slot)?;}
         }
         }
         let waiting=Instant::now();let received=self.receive_event(timeout);self.channel_wait.record(waiting);
-        let Some(event)=received? else{return Ok(vec![])};
+        let Some(event)=received? else{return Ok(Received::Rows(vec![]))};
         let route=match &event{Event::Connected{route,..}|Event::Frame{route,..}|Event::VenueQuote{route,..}|Event::Disconnected{route,..}=>route,_=>return Err("native ingress credit retained after dequeue; owner incomplete".into())};
-        if !self.workers.contains_key(route){self.retired+=1;if event.is_quote(){self.retired_frames+=1;}return Ok(vec![])}
+        if !self.workers.contains_key(route){self.retired+=1;if event.is_quote(){self.retired_frames+=1;}return Ok(Received::Rows(vec![]))}
         let mut rows=Vec::new();
         match event {
             Event::Connected{route,token,generation}=>{
                 let worker=self.workers.get_mut(&route).unwrap();
                 if worker.venue.is_some() && (generation<=worker.generation || !venue_current(&self.control, &route, &token, generation)?) {
-                    return Ok(vec![]);
+                    return Ok(Received::Rows(vec![]));
                 }
                 worker.token=token.clone();worker.generation=generation;worker.connected=true;self.generations.insert(route.clone(),generation);
                 if worker.spot && worker.venue.is_none() {
@@ -1402,7 +1626,7 @@ impl Runtime {
                 else{rows.push(json!({"type":"feed","action":{"type":"route","route":route,"slot":worker.slot,"token":token,"generation":generation,"connected":true,"replacement":worker.replacement,"applied":self.settings.perpetual_symbols}}));}
             },
             Event::Disconnected{route,generation}=>{
-                let worker=self.workers.get_mut(&route).unwrap();if worker.generation!=generation||generation==0{return Ok(vec![])}worker.connected=false;
+                let worker=self.workers.get_mut(&route).unwrap();if worker.generation!=generation||generation==0{return Ok(Received::Rows(vec![]))}worker.connected=false;
                 if worker.spot {rows.push(spot_route_row(worker,false,&self.settings.spot_symbols,&self.native_spot));}
                 else {rows.push(json!({"type":"feed","action":{"type":"route","route":route,"slot":worker.slot,"token":worker.token,"generation":generation,"connected":false,"replacement":worker.replacement,"applied":[]}}));}
             },
@@ -1413,7 +1637,7 @@ impl Runtime {
                     || !venue_current(&self.control,&route,&token,generation)?
                     || !self.native_spot[&venue].instruments.contains_key(&quote.symbol) {
                     self.retired_frames+=1;
-                    return Ok(vec![]);
+                    return Ok(Received::Rows(vec![]));
                 }
                 let processing=self.clock();
                 self.supplied+=1;
@@ -1444,14 +1668,16 @@ impl Runtime {
                 else {
                     let membership=*self.memberships.get(tick.symbol).ok_or("unsubscribed native frame")?;
                     payload["_ptk_connection_id"]=json!(token);payload["_ptk_connection_generation"]=json!(generation);payload["run_time_ms"]=json!(clock.wall_ms);
-                    let mut row = json!({"type":"feed","action":{"type":"raw_captured","route":route,"payload":null,"membership":membership,"serial":self.serials[&route],"wall_ms":processing.wall_ms,"monotonic_ms":processing.monotonic_ms,"ingress_clock":{"wall_ms":clock.wall_ms,"monotonic_ms":clock.monotonic_ms}}});
-                    row["action"]["payload"] = payload;
-                    rows.push(row);
+                    let serial = self.serials[&route];
+                    let frame = CapturedFrame::new(
+                        route, payload, membership, serial, processing, clock,
+                    );
+                    return Ok(frame.into_batch(rows));
                 }
             },
             _=>return Err("native ingress credit retained after dequeue; owner incomplete".into()),
         }
-        Ok(rows)
+        Ok(Received::Rows(rows))
     }
     fn receive_event(&self,timeout:Duration)->Result<Option<Event>> {
         match self.receiver.try_recv() {

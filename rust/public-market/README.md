@@ -203,3 +203,17 @@ the quote queue. Existing subscription, freshness and promotion checks apply.
 \`Control::primary_probe_counts\` returns cumulative sent, resumed, timeout
 and send-error counts for the opted-in shadow session. Resumed means inbound
 transport activity. Use the delivery counters to assess quote availability.
+
+### Direct perpetual delivery
+
+`Runtime::recv_native` returns a `Received::Perpetual` only for a checked
+perpetual book with a flat payload and no reserved JSON keys. Controls,
+spot data and special JSON shapes stay on the generated row path.
+`CapturedFrame` has no public constructor or deserializer. Consumers can
+account the complete original row via `Serialize`, materialize it for
+diagnostics, or move the payload into the same `Action::RawCaptured`.
+`Runtime::recv` still returns generated rows for all inputs.
+
+`Selector::gate_compact` borrows a frame during the final delivery check.
+It shares Gate's clock, qualification, selection, retirement and failure
+handling. The caller may use the original frame only after acceptance.
