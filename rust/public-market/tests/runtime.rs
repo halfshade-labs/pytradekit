@@ -580,6 +580,8 @@ fn quiet_primary_probes_before_reconnecting_only_the_unresponsive_generation() {
             if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)));
     }
     let counts = control.primary_probe_counts().unwrap();
+    assert!(control.shadow_probe_counts().is_none());
+    assert!(control.spot_probe_counts().is_none());
     assert_eq!((counts.sent, counts.resumed, counts.timeouts, counts.send_errors), (2, 1, 1, 0));
     assert_eq!(control.perpetual_retry_counts(PerpetualRetry::Probe), Some([1, 0]));
     assert_eq!(control.perpetual_retry_counts(PerpetualRetry::Wire), Some([0, 0]));
@@ -648,4 +650,91 @@ fn opted_in_retries_classify_real_socket_failures_per_slot_and_exclude_shutdown(
     }
     runtime.shutdown().unwrap();
     assert_retries(&control);
+}
+
+#[test]
+fn quiet_shadow_and_spot_recover_independently_while_primary_answers() {
+    use ptk_public_market::runtime::{PerpetualRetry, SpotProbe};
+    use retry_peers::{accept, listen};
+    fn ping(socket: &mut tungstenite::WebSocket<std::net::TcpStream>, wait: u64) {
+        socket.get_mut().set_read_timeout(Some(Duration::from_secs(wait))).unwrap();
+        assert!(matches!(socket.read().unwrap(), Message::Ping(data) if data.is_empty()));
+    }
+    let (primary, perpetual) = listen();
+    let (backup, other) = listen();
+    let (spot, spot_endpoint) = listen();
+    let symbols = vec!["BTCUSDT".to_owned(), "ETHUSDT".to_owned()];
+    let settings = Settings {
+        mode: "shadow".into(), session: "secondary-idle".into(), perpetual, spot: spot_endpoint,
+        perpetual_symbols: symbols.clone(), spot_symbols: symbols,
+        fixture_backup_endpoint: Some(other), fixture_wall_ms: None,
+    };
+    let mut runtime = Runtime::start_configured_with_binance_recovery(
+        settings, Default::default(), SpotProbe::ReceiveStages,
+    ).unwrap();
+    let mut main = accept(&primary, 4);
+    let mut silent = accept(&backup, 4);
+    let mut cash = accept(&spot, 4);
+    let control = runtime.control();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while runtime.accounting()["acknowledged"] != 3 {
+        runtime.recv(Duration::from_millis(25)).unwrap();
+        assert!(Instant::now() < deadline);
+    }
+    ping(&mut main, 15);
+    main.flush().unwrap();
+    // Keep both old TCP streams alive without flushing their pending Pongs.
+    ping(&mut cash, 10);
+    ping(&mut silent, 10);
+    ping(&mut main, 6);
+    main.flush().unwrap();
+    let _next_cash = accept(&spot, 6);
+    let _next_shadow = accept(&backup, 10);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut retired = [false; 2];
+    let mut restored = [false; 2];
+    while restored != [true; 2] {
+        for row in runtime.recv(Duration::from_millis(25)).unwrap() {
+            let (index, action) = if row["type"] == "spot_route" {
+                (0, &row)
+            } else {
+                assert_eq!(row["type"], "feed");
+                assert_eq!(row["action"]["slot"], 1);
+                (1, &row["action"])
+            };
+            if action["connected"] == true {
+                assert!(retired[index] && !restored[index]);
+                assert_eq!(action["generation"], 2);
+                restored[index] = true;
+            } else {
+                assert_eq!(action["connected"], false);
+                assert_eq!(action["generation"], 1);
+                assert!(!retired[index]);
+                retired[index] = true;
+            }
+        }
+        assert!(Instant::now() < deadline, "retired={retired:?} restored={restored:?}");
+    }
+    let main_counts = control.primary_probe_counts().unwrap();
+    assert_eq!((main_counts.sent, main_counts.resumed, main_counts.timeouts), (2, 2, 0));
+    for counts in [control.shadow_probe_counts(), control.spot_probe_counts()] {
+        let c = counts.unwrap();
+        assert_eq!((c.sent, c.resumed, c.timeouts, c.send_errors), (1, 0, 1, 0));
+    }
+    assert_eq!(control.perpetual_retry_counts(PerpetualRetry::Probe), Some([0, 1]));
+    for route in control.physical.lock().unwrap().values() {
+        let generation = if route["slot"] == 0 && route["spot"] == false { 1 } else { 2 };
+        assert_eq!(route["generation"], generation);
+        assert_eq!(route["connected"], true);
+    }
+    assert_eq!(runtime.accounting()["wire_raw_received"], 0);
+    assert_eq!(runtime.accounting()["supplied"], 0);
+    assert!(runtime.accounting()["first_failure"].is_null());
+    runtime.request_handoff_shutdown().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !runtime.handoff_shutdown_ready().unwrap() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runtime.shutdown().unwrap();
 }

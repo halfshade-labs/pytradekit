@@ -42,7 +42,7 @@ impl RotationPolicy {
     fn due(self,due:u64,now:u64)->bool{now>=due}
 }
 #[derive(Clone,Copy,Default)]
-struct LifecyclePolicy {spot_dns:bool,perpetual_recovery:bool,recovery:RecoveryPolicy,rotation:RotationPolicy}
+struct LifecyclePolicy {spot_dns:bool,perpetual_recovery:bool,probe_secondary:bool,recovery:RecoveryPolicy,rotation:RotationPolicy}
 fn public_jitter(spread:u64)->Result<u64>{
     if spread==0{return Ok(0)}
     // Retry-only entropy, never on the quote path. Rejection sampling preserves
@@ -386,9 +386,9 @@ pub struct Control {
     pub failure_progress:Arc<Mutex<Option<FailureProgress>>>,
     spot_ingress: Option<Arc<Mutex<Option<Arc<SpotIngress>>>>>,
     spot_decode_failures: Option<Arc<AtomicU64>>,
-    perpetual_diagnostics: Option<Arc<PerpetualDiagnostics>>,
+    binance_diagnostics: Option<Arc<BinanceDiagnostics>>,
 }
-impl Default for Control {fn default()->Self{Self{wake:WakeSignal::default(),physical:Arc::new(Mutex::new(BTreeMap::new())),promotion:Arc::new(Mutex::new(None)),origin:Instant::now(),fixture_wall:Arc::new(AtomicI64::new(0)),failure:Arc::new(Mutex::new(None)),failure_accounting:Arc::new(Mutex::new(None)),handoff:None,failure_progress:Arc::new(Mutex::new(None)),spot_ingress:None,spot_decode_failures:None,perpetual_diagnostics:None}}}
+impl Default for Control {fn default()->Self{Self{wake:WakeSignal::default(),physical:Arc::new(Mutex::new(BTreeMap::new())),promotion:Arc::new(Mutex::new(None)),origin:Instant::now(),fixture_wall:Arc::new(AtomicI64::new(0)),failure:Arc::new(Mutex::new(None)),failure_accounting:Arc::new(Mutex::new(None)),handoff:None,failure_progress:Arc::new(Mutex::new(None)),spot_ingress:None,spot_decode_failures:None,binance_diagnostics:None}}}
 impl Control {pub fn clock(&self)->Clock {let mut c=clock(self.origin);let wall=self.fixture_wall.load(Ordering::Acquire);if wall!=0{c.wall_ms=wall+c.monotonic_ms;}c}}
 impl Control {
     fn spot_ingress_generation(&self, token: &str, generation: u64) -> Option<Arc<SpotIngress>> {
@@ -446,10 +446,13 @@ impl Control {
 // the market's freshness budget. Probe only an acknowledged public slot
 // after consecutive idle reads. A quiet market may still answer a Ping.
 const PRIMARY_IDLE: Duration = Duration::from_secs(10);
-const PRIMARY_REPLY: Duration = Duration::from_secs(5);
+// Spread simultaneous idle sessions across distinct probe and recovery times.
+const SPOT_IDLE: Duration = Duration::from_secs(15);
+const SHADOW_IDLE: Duration = Duration::from_secs(20);
+const PROBE_REPLY: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
-enum PrimarySilence {
+enum IdleProbe {
     #[default]
     Active,
     Quiet(Instant),
@@ -463,15 +466,15 @@ enum IdleAction {
     Reconnect,
 }
 
-impl PrimarySilence {
-    fn idle(&mut self, now: Instant) -> IdleAction {
+impl IdleProbe {
+    fn idle(&mut self, now: Instant, threshold: Duration) -> IdleAction {
         match *self {
             Self::Active => *self = Self::Quiet(now),
-            Self::Quiet(start) if now.duration_since(start) >= PRIMARY_IDLE => {
+            Self::Quiet(start) if now.duration_since(start) >= threshold => {
                 *self = Self::Probing(now);
                 return IdleAction::Ping;
             }
-            Self::Probing(sent) if now.duration_since(sent) >= PRIMARY_REPLY => {
+            Self::Probing(sent) if now.duration_since(sent) >= PROBE_REPLY => {
                 return IdleAction::Reconnect;
             }
             _ => {}
@@ -483,7 +486,8 @@ impl PrimarySilence {
         &mut self,
         frame: &Reception,
         socket: &mut WorkerSocket,
-        counts: &PerpetualDiagnostics,
+        threshold: Duration,
+        counts: &ProbeCounters,
         stop: &AtomicBool,
     ) -> Result<()> {
         if matches!(frame, Reception::Event(_)) {
@@ -495,11 +499,11 @@ impl PrimarySilence {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        match self.idle(Instant::now()) {
+        match self.idle(Instant::now(), threshold) {
             IdleAction::Wait => {}
             IdleAction::Ping => {
                 let WorkerSocket::Binance(public) = socket else {
-                    return Err("invalid perpetual probe route".into());
+                    return Err("invalid Binance probe route".into());
                 };
                 if let Err(error) = public.ping_idle() {
                     counts.send_errors.fetch_add(1, Ordering::Relaxed);
@@ -509,7 +513,7 @@ impl PrimarySilence {
             }
             IdleAction::Reconnect => {
                 counts.timeouts.fetch_add(1, Ordering::Relaxed);
-                return Err("perpetual idle probe timeout".into());
+                return Err("Binance idle probe timeout".into());
             }
         }
         Ok(())
@@ -537,63 +541,127 @@ pub enum PerpetualRetry {
 }
 
 #[derive(Default)]
-struct PerpetualDiagnostics {
+struct BinanceDiagnostics {
     retries: [[AtomicU64; 2]; PerpetualRetry::Worker as usize + 1],
+    primary: ProbeCounters,
+    secondary: Option<SecondaryProbes>,
+}
+
+#[derive(Default)]
+struct SecondaryProbes {
+    shadow: ProbeCounters,
+    spot: ProbeCounters,
+}
+
+impl BinanceDiagnostics {
+    fn idle_probe(&self, spot: bool, slot: u8, symbols: usize) -> Option<(Duration, &ProbeCounters)> {
+        if symbols <= 1 { return None; }
+        match (spot, slot) {
+            (false, 0) => Some((PRIMARY_IDLE, &self.primary)),
+            (false, 1) => Some((SHADOW_IDLE, &self.secondary.as_ref()?.shadow)),
+            (true, 0) => Some((SPOT_IDLE, &self.secondary.as_ref()?.spot)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProbeCounters {
     sent: AtomicU64,
     resumed: AtomicU64,
     timeouts: AtomicU64,
     send_errors: AtomicU64,
 }
 
-/// Cumulative process counts for slot zero, including its replacements.
+/// Cumulative process counts for a single Binance route, including its replacements.
 /// Any inbound frame proves transport activity, never quote eligibility.
 #[derive(Debug, PartialEq, Eq)]
-pub struct PrimaryProbeCounts {
+pub struct IdleProbeCounts {
     pub sent: u64,
     pub resumed: u64,
     pub timeouts: u64,
     pub send_errors: u64,
 }
 
+/// Existing slot-zero API.
+pub type PrimaryProbeCounts = IdleProbeCounts;
+
+impl ProbeCounters {
+    fn counts(&self) -> IdleProbeCounts {
+        IdleProbeCounts {
+            sent: self.sent.load(Ordering::Relaxed),
+            resumed: self.resumed.load(Ordering::Relaxed),
+            timeouts: self.timeouts.load(Ordering::Relaxed),
+            send_errors: self.send_errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
 impl Control {
     /// Cumulative primary and shadow retries, including replacements in each
     /// slot. Intentional retirement and shutdown do not schedule retries.
     pub fn perpetual_retry_counts(&self, reason: PerpetualRetry) -> Option<[u64; 2]> {
-        let diagnostics = self.perpetual_diagnostics.as_ref()?;
+        let diagnostics = self.binance_diagnostics.as_ref()?;
         Some(diagnostics.retries[reason as usize].each_ref().map(|n| n.load(Ordering::Relaxed)))
     }
 
     pub fn primary_probe_counts(&self) -> Option<PrimaryProbeCounts> {
-        self.perpetual_diagnostics.as_ref().map(|counts| PrimaryProbeCounts {
-            sent: counts.sent.load(Ordering::Relaxed),
-            resumed: counts.resumed.load(Ordering::Relaxed),
-            timeouts: counts.timeouts.load(Ordering::Relaxed),
-            send_errors: counts.send_errors.load(Ordering::Relaxed),
-        })
+        Some(self.binance_diagnostics.as_ref()?.primary.counts())
     }
+
+    pub fn shadow_probe_counts(&self) -> Option<IdleProbeCounts> {
+        Some(self.binance_diagnostics.as_ref()?.secondary.as_ref()?.shadow.counts())
+    }
+
+    pub fn spot_probe_counts(&self) -> Option<IdleProbeCounts> {
+        Some(self.binance_diagnostics.as_ref()?.secondary.as_ref()?.spot.counts())
+    }
+}
+
+#[test]
+fn only_configured_multi_symbol_binance_routes_get_staggered_idle_probes() {
+    let mut counts = BinanceDiagnostics::default();
+    assert!(counts.idle_probe(false, 1, 22).is_none());
+    assert!(counts.idle_probe(true, 0, 22).is_none());
+    counts.secondary = Some(SecondaryProbes::default());
+    for (spot, slot, seconds) in [(false, 0, 10), (true, 0, 15), (false, 1, 20)] {
+        assert!(counts.idle_probe(spot, slot, 0).is_none());
+        assert!(counts.idle_probe(spot, slot, 1).is_none());
+        let (threshold, _) = counts.idle_probe(spot, slot, 2).unwrap();
+        assert_eq!(threshold, Duration::from_secs(seconds));
+        let mut probe = IdleProbe::default();
+        let start = Instant::now();
+        let ping = start + threshold;
+        assert_eq!(probe.idle(start, threshold), IdleAction::Wait);
+        assert_eq!(probe.idle(ping - Duration::from_nanos(1), threshold), IdleAction::Wait);
+        assert_eq!(probe.idle(ping, threshold), IdleAction::Ping);
+        assert_eq!(probe.idle(ping + PROBE_REPLY, threshold), IdleAction::Reconnect);
+    }
+    assert!(counts.idle_probe(true, 1, 22).is_none());
+    assert!(counts.idle_probe(false, 2, 22).is_none());
 }
 
 #[test]
 fn primary_silence_uses_consecutive_idle_reads_and_one_outstanding_ping() {
     use IdleAction::*;
-    let mut quiet = PrimarySilence::default();
+    let mut quiet = IdleProbe::default();
     let start = Instant::now();
     let before = Duration::from_nanos(1);
-    assert_eq!(quiet.idle(start), Wait);
-    assert_eq!(quiet.idle(start + PRIMARY_IDLE - before), Wait);
+    assert_eq!(quiet.idle(start, PRIMARY_IDLE), Wait);
+    assert_eq!(quiet.idle(start + PRIMARY_IDLE - before, PRIMARY_IDLE), Wait);
     assert!(!quiet.activity());
     let next = start + PRIMARY_IDLE;
-    assert_eq!(quiet.idle(next), Wait);
+    assert_eq!(quiet.idle(next, PRIMARY_IDLE), Wait);
     let ping = next + PRIMARY_IDLE;
-    assert_eq!(quiet.idle(ping), Ping);
-    assert_eq!(quiet.idle(ping + PRIMARY_REPLY - before), Wait);
+    assert_eq!(quiet.idle(ping, PRIMARY_IDLE), Ping);
+    assert_eq!(quiet.idle(ping + PROBE_REPLY - before, PRIMARY_IDLE), Wait);
     assert!(quiet.activity());
     assert!(!quiet.activity());
     // A pause spent outside socket reads must not start a probe or time it out.
     let later = ping + Duration::from_secs(120);
-    assert_eq!(quiet.idle(later), Wait);
-    assert_eq!(quiet.idle(later + PRIMARY_IDLE), Ping);
-    assert_eq!(quiet.idle(later + PRIMARY_IDLE + PRIMARY_REPLY), Reconnect);
+    assert_eq!(quiet.idle(later, PRIMARY_IDLE), Wait);
+    assert_eq!(quiet.idle(later + PRIMARY_IDLE, PRIMARY_IDLE), Ping);
+    assert_eq!(quiet.idle(later + PRIMARY_IDLE + PROBE_REPLY, PRIMARY_IDLE), Reconnect);
 }
 
 /// A receive returns the existing generated rows or one ordinary perpetual
@@ -1094,10 +1162,25 @@ impl Runtime {
     pub fn start_configured_with_feed_recovery(
         settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe,
     ) -> Result<Self> {
+        Self::configured_recovery(settings, native_spot, probe, false)
+    }
+
+    /// Same configured shadow policy, with independent idle probes for the
+    /// multi-symbol Binance shadow and spot routes. Other venues are unchanged.
+    pub fn start_configured_with_binance_recovery(
+        settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe,
+    ) -> Result<Self> {
+        Self::configured_recovery(settings, native_spot, probe, true)
+    }
+
+    fn configured_recovery(
+        settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe, probe_secondary: bool,
+    ) -> Result<Self> {
         let mode = select_ingress_mode(std::env::var_os("CEA_NATIVE_INGRESS_COOPERATE").as_deref(), true)?;
         let policy = LifecyclePolicy {
             spot_dns: true,
             perpetual_recovery: settings.mode == "shadow",
+            probe_secondary,
             ..LifecyclePolicy::default()
         };
         Self::start_with_subscriptions(settings, policy, true, mode, probe, native_spot)
@@ -1152,7 +1235,10 @@ impl Runtime {
             control.spot_decode_failures = Some(Arc::new(AtomicU64::new(0)));
         }
         if lifecycle.perpetual_recovery {
-            control.perpetual_diagnostics = Some(Arc::new(PerpetualDiagnostics::default()));
+            control.binance_diagnostics = Some(Arc::new(BinanceDiagnostics {
+                secondary: lifecycle.probe_secondary.then(SecondaryProbes::default),
+                ..BinanceDiagnostics::default()
+            }));
         }
         let spot_route = if lifecycle.spot_dns { spot_dns::Route::new(&settings.spot).map(Arc::new) } else { None };
         let mut this=Self {spot_route,settings,workers:BTreeMap::new(),sender,receiver,native_spot,native_spot_generation:Arc::new(AtomicU64::new(0)),failure:control.failure.clone(),origin:control.origin,next:0,generations:BTreeMap::new(),memberships,serials:BTreeMap::new(),supplied:0,retired:0,fixture_wall,anchored:false,received:Arc::new(AtomicU64::new(0)),retired_frames:0,queue_age:AgeStats::default(),source_age:AgeStats::default(),control,recv_total:Timing::default(),channel_wait:Timing::default(),lifecycle,retiring:BTreeMap::new(),pending_targets:None,ingress_mode,ingress_credits:if ingress_mode==IngressMode::V2{Some(IngressCredits::new())}else{None}};
@@ -1180,8 +1266,8 @@ impl Runtime {
         let stop=Arc::new(AtomicBool::new(false));let worker_stop=stop.clone();let failure=self.failure.clone();let sender=self.sender.clone();
         let origin=self.origin;let fixture_wall=self.fixture_wall.clone();let received=self.received.clone();let id=route.clone();let session=self.settings.session.clone();
         let physical=self.control.physical.clone();let wake=self.control.wake.clone();
-        let diagnostics = self.control.perpetual_diagnostics.as_ref()
-            .filter(|_| !spot && slot < 2).cloned();
+        let binance = self.control.binance_diagnostics.as_ref()
+            .filter(|_| venue.is_none() && slot < 2).cloned();
         let buffer_tls = self.lifecycle.perpetual_recovery && !spot && symbols.len() > 1;
         let spot_observer = self.control.spot_ingress.as_ref().filter(|_| spot && venue.is_none()).cloned();
         let spot_decode_failures = self.control.spot_decode_failures.as_ref().filter(|_| spot && venue.is_none()).cloned();
@@ -1192,7 +1278,8 @@ impl Runtime {
         let recovery=self.lifecycle.recovery;
         let ingress=WorkerIngress{mode:self.ingress_mode,credits:self.ingress_credits.clone(),stop:worker_stop.clone()};
         let join=thread::Builder::new().name(route.clone()).spawn(move||{
-            let probes = diagnostics.as_deref().filter(|_| slot == 0 && symbols.len() > 1);
+            let probes = binance.as_deref().and_then(|d| d.idle_probe(spot, slot, symbols.len()));
+            let diagnostics = binance.as_deref().filter(|_| !spot);
             let mut generation=0;let mut recovery=Recovery::new(recovery);let mut exit=WorkerExit::default();
             while !worker_stop.load(Ordering::Acquire) {
                 if failure.lock().map_or(true,|f|f.is_some()){break}
@@ -1251,7 +1338,7 @@ impl Runtime {
                         socket.subscribe(generation, &symbols)?;
                         WorkerSocket::Binance(socket)
                     };
-                    let mut silence = PrimarySilence::default();
+                    let mut silence = IdleProbe::default();
                     let ack_deadline=Instant::now()+Duration::from_secs(5);
                     let mut ack=false;let mut before_ack=Vec::new();
                     // Only individually ACKed native quotes enter this buffer.
@@ -1319,8 +1406,8 @@ impl Runtime {
                                 socket.receive_timeout()
                             }
                         }?;
-                        if let Some(counts) = probes.filter(|_| ack) {
-                            silence.observe(&received_frame, &mut socket, counts, &worker_stop)
+                        if let Some((threshold, counts)) = probes.filter(|_| ack) {
+                            silence.observe(&received_frame, &mut socket, threshold, counts, &worker_stop)
                                 .inspect_err(|_| retry = PerpetualRetry::Probe)?;
                         }
                         match received_frame {
@@ -1399,7 +1486,7 @@ impl Runtime {
                 if worker_stop.load(Ordering::Acquire)||failure.lock().map_or(true,|f|f.is_some()){break}
                 // Subscription or parse uncertainty cannot resume the same physical generation.
                 let jitter=match public_jitter(recovery.policy.spread()){Ok(jitter)=>jitter,Err(error)=>{fail_notified(&failure,&wake,error);break}};
-                if let Some(counts) = diagnostics.as_ref().filter(|_| attempt.is_err()) {
+                if let Some(counts) = diagnostics.filter(|_| attempt.is_err()) {
                     counts.retries[retry as usize][slot as usize].fetch_add(1, Ordering::Relaxed);
                 }
                 let delay=recovery.retry_delay(origin.elapsed().as_millis() as u64,jitter);
