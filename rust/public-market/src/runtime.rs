@@ -1281,12 +1281,16 @@ impl Runtime {
                         .and_then(|probe| probe.receive.as_ref()).and_then(|state| state.lock().ok()) {
                         stages.dequeue(&tick.symbol, processing.monotonic_ms);
                     }
-                    rows.push(json!({"type":"spot_raw","token":token,"generation":generation,"payload":payload,"now_ms":processing.wall_ms,"receive_ms":clock.wall_ms}));
+                    let mut row = json!({"type":"spot_raw","token":token,"generation":generation,"payload":null,"now_ms":processing.wall_ms,"receive_ms":clock.wall_ms});
+                    row["payload"] = payload;
+                    rows.push(row);
                 }
                 else {
                     let membership=*self.memberships.get(&tick.symbol).ok_or("unsubscribed native frame")?;
                     payload["_ptk_connection_id"]=json!(token);payload["_ptk_connection_generation"]=json!(generation);payload["run_time_ms"]=json!(clock.wall_ms);
-                    rows.push(json!({"type":"feed","action":{"type":"raw_captured","route":route,"payload":payload,"membership":membership,"serial":self.serials[&route],"wall_ms":processing.wall_ms,"monotonic_ms":processing.monotonic_ms,"ingress_clock":{"wall_ms":clock.wall_ms,"monotonic_ms":clock.monotonic_ms}}}));
+                    let mut row = json!({"type":"feed","action":{"type":"raw_captured","route":route,"payload":null,"membership":membership,"serial":self.serials[&route],"wall_ms":processing.wall_ms,"monotonic_ms":processing.monotonic_ms,"ingress_clock":{"wall_ms":clock.wall_ms,"monotonic_ms":clock.monotonic_ms}}});
+                    row["action"]["payload"] = payload;
+                    rows.push(row);
                 }
             },
             _=>return Err("native ingress credit retained after dequeue; owner incomplete".into()),

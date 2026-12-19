@@ -191,7 +191,7 @@ impl PublicSocket {
             Message::Text(raw)=>{
                 self.messages+=1;self.bytes+=raw.len() as u64;
                 observe(TextDecode::Received);
-                let v: Value=crate::json::parse(raw.as_bytes()).map_err(|error| {
+                let v: Value=crate::json::binance_value(raw.as_bytes()).map_err(|error| {
                     observe(TextDecode::Failed);
                     error.to_string()
                 })?;
@@ -200,7 +200,11 @@ impl PublicSocket {
                     if v.get("result")!=Some(&Value::Null) {return Err("subscription rejected".into())}
                     self.pending=None;return Ok(Reception::Event(json!({"type":"ack","id":id})));
                 }
-                Ok(json!({"type":"raw","payload":v}))
+                // Move the already checked book into the envelope. Interpolating
+                // a Value in json! would serialize its entire tree again.
+                let mut event = json!({"type":"raw","payload":null});
+                event["payload"] = v;
+                Ok(event)
             },
             Message::Ping(data)=>Ok(json!({"type":"ping","bytes":data.len()})),
             Message::Pong(data)=>Ok(json!({"type":"pong","bytes":data.len()})),
