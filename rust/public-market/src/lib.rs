@@ -209,6 +209,7 @@ fn coverage_expiry(v: &Value, clock: Clock) -> Option<i64> {
 }
 #[derive(Default)]
 pub struct Selector {
+    reset_revision: u64,
     stream: String, mode: String, stopped: bool, started: bool, first_failure: Option<String>,
     targets: BTreeSet<String>, members: BTreeMap<String,u64>, epochs: BTreeMap<String,u64>,
     routes: Vec<Route>, available: BTreeMap<String,bool>, selected: BTreeMap<String,String>,
@@ -230,6 +231,15 @@ pub struct Selector {
     #[cfg(test)] selection_quote_clones:usize,
 }
 impl Selector {
+    /// Equal revisions on this same selector guarantee identical reset controls.
+    /// Delivery watermarks, quote contents and freshness checks are not cached.
+    /// None permanently disables reuse after counter exhaustion.
+    pub fn reset_revision(&self) -> Option<u64> {
+        (self.reset_revision != u64::MAX).then_some(self.reset_revision)
+    }
+    fn invalidate_resets(&mut self) {
+        self.reset_revision = self.reset_revision.saturating_add(1);
+    }
     /// Same target membership, epoch and availability as `symbol_control`.
     /// Does not qualify quotes, advance clocks or inspect delivery watermarks.
     pub fn reset_control(&self,symbol:&str)->Option<ResetControl> {
@@ -353,7 +363,19 @@ impl Selector {
         Ok(self.routes.iter().find(|r|r.route==route).is_some_and(|r|r.replacement&&r.connected&&r.applied==self.targets&&self.targets.iter().all(|s|self.qualified(r,s,clock,self.mode=="shadow"&&r.slot==0))))
     }
     fn reject(&mut self, reason: &str) { *self.rejections.entry(reason.into()).or_default()+=1; }
-    fn epoch(&mut self,s: &str) { *self.epochs.entry(s.into()).or_default()+=1; }
+    fn epoch(&mut self,s: &str) {
+        self.invalidate_resets();
+        *self.epochs.entry(s.into()).or_default()+=1;
+    }
+    fn set_available(&mut self, symbol: &str, value: bool) {
+        if let Some(previous) = self.available.get_mut(symbol) {
+            if *previous == value { return; }
+            *previous = value;
+        } else {
+            self.available.insert(symbol.to_owned(), value);
+        }
+        self.invalidate_resets();
+    }
     fn current_route(&self, route: &Route, v: &Value) -> bool {
         route.connected && text(v,CONNECTION)==Some(route.token.as_str()) && v.get(GENERATION).and_then(Value::as_u64)==Some(route.generation)
     }
@@ -365,7 +387,7 @@ impl Selector {
     }
     fn unavailable(&mut self,s: &str) {
         if self.available.get(s)==Some(&true) && !self.gap_fenced.contains(s) { self.epoch(s); }
-        self.available.insert(s.into(),false); self.gap_fenced.remove(s);
+        self.set_available(s, false); self.gap_fenced.remove(s);
     }
     #[cfg(test)]
     fn selection_snapshot(&mut self,index:usize,symbol:&str)->(String,u64,Value) {
@@ -400,7 +422,7 @@ impl Selector {
                 continue;
             };
             let (route_id,serial,sequence)=(route.route.clone(),route.serial,update(quote));
-            self.selected.insert(s.clone(),route_id.clone()); self.available.insert(s.clone(),true); self.gap_fenced.remove(&s);
+            self.selected.insert(s.clone(),route_id.clone()); self.set_available(&s, true); self.gap_fenced.remove(&s);
             self.coverage.entry(s.clone()).and_modify(|v|*v=(*v).max(expiry)).or_insert(expiry);
             if !publish { continue }
             let high=self.staged.get(&s).or_else(||self.enqueued.get(&s));
@@ -433,7 +455,9 @@ impl Selector {
                 self.reject("timestamp");
                 continue;
             };
-            self.selected.insert(s.clone(),route_id.clone()); self.available.insert(s.clone(),true); self.gap_fenced.remove(&s);
+            self.selected.insert(s.clone(),route_id.clone());
+            if self.available.insert(s.clone(), true) != Some(true) { self.invalidate_resets(); }
+            self.gap_fenced.remove(&s);
             self.coverage.entry(s.clone()).and_modify(|v|*v=(*v).max(expiry)).or_insert(expiry);
             if !publish { continue }
             let high=self.staged.get(&s).or_else(||self.enqueued.get(&s));
@@ -488,7 +512,7 @@ impl Selector {
         if self.routes[i].slot==0 && !self.routes[i].replacement { self.primary.insert(s.clone(),v); }
         if self.contributes(&self.routes[i]) {
             if self.coverage.get(&s).is_some_and(|until|clock.monotonic_ms>*until) {self.unavailable(&s);}
-            self.available.insert(s.clone(),true);
+            self.set_available(&s, true);
             self.coverage.entry(s.clone()).and_modify(|v|*v=(*v).max(expiry)).or_insert(expiry);
             let now=self.clock.unwrap_or(clock);
             if fresh(&self.routes[i].quotes[&s],now) {self.select(now,true,Some(&s));}
@@ -524,6 +548,8 @@ impl Selector {
         let targets: BTreeSet<_>=symbols.iter().cloned().collect();
         if targets.len()>MAX_SYMBOLS || symbols.len()!=targets.len() || targets.iter().any(|s|!symbol_valid(s)) {return Err("invalid/duplicate or excess symbols".into())}
         let changed: Vec<_>=self.targets.symmetric_difference(&targets).cloned().collect();
+        // Membership changes can insert or remove control rows directly.
+        if !changed.is_empty() { self.invalidate_resets(); }
         for s in changed { *self.members.entry(s.clone()).or_default()+=1;
             if !targets.contains(&s) {self.epoch(&s);self.available.remove(&s);self.selected.remove(&s);self.staged.remove(&s);self.gated.remove(&s);self.coverage.remove(&s);self.gap_fenced.remove(&s);for r in &mut self.routes {r.quotes.remove(&s);}}
             else {self.epochs.entry(s.clone()).or_default();self.available.insert(s,false);}
@@ -726,6 +752,7 @@ mod selection_snapshot_tests {
         // Only test reference flags, route_state_constructions, reference_clone_count
         // and selection_quote_clones are excluded; call/sweep traces still match.
         assert_eq!(reference.state(),thin.state());assert_eq!(reference.diagnostics(),thin.diagnostics());assert_eq!(caches(reference),caches(thin));
+        assert_eq!(reference.reset_revision, thin.reset_revision);
         assert_eq!(reference.stream,thin.stream);assert_eq!(reference.mode,thin.mode);assert_eq!(reference.started,thin.started);assert_eq!(reference.stopped,thin.stopped);assert_eq!(reference.targets,thin.targets);assert_eq!(reference.epochs,thin.epochs);assert_eq!(reference.available,thin.available);assert_eq!(reference.outbox,thin.outbox);assert_eq!(reference.clock.map(|c|(c.wall_ms,c.monotonic_ms)),thin.clock.map(|c|(c.wall_ms,c.monotonic_ms)));
         assert_eq!(reference.selection_calls,thin.selection_calls);assert_eq!(reference.poll_sweeps,thin.poll_sweeps);assert_eq!(reference.first_failure,thin.first_failure);assert_eq!(reference.coverage,thin.coverage);assert_eq!(reference.gap_fenced,thin.gap_fenced);assert_eq!(reference.sweep_due_ms,thin.sweep_due_ms);assert_eq!(reference.sweep_states,thin.sweep_states);
     }
@@ -929,13 +956,47 @@ mod selection_snapshot_tests {
         assert!(selector.reset_controls().all(|(_, control)| control.epoch > 0));
     }
     #[test]
+    fn reset_revision_ignores_watermarks_and_fails_open_to_resampling_on_exhaustion() {
+        let (mut reference, mut selector, symbols) = poll_state_pair("shadow", 2);
+        let initial = selector.reset_revision().unwrap();
+        // The shadow may advance its own watermarks, never primary availability.
+        action(&mut reference, &mut selector, raw("r1","t1",1,&symbols[0],1,1,0,0));
+        action(&mut reference, &mut selector, poll(0));
+        assert_eq!(selector.reset_revision(), Some(initial));
+        for seq in 1..=5 {
+            action(&mut reference, &mut selector, raw("r0","t0",1,&symbols[0],seq,1,0,0));
+            let frame = action(&mut reference, &mut selector, poll(0)).frames.pop().unwrap();
+            let current = selector.reset_revision().unwrap();
+            assert!(current > initial);
+            assert!(selector.symbol_control(&symbols[0]).unwrap().delivery_pending);
+            assert_eq!(action(&mut reference, &mut selector, gate(frame, 0)).accepted, Some(true));
+            assert!(!selector.symbol_control(&symbols[0]).unwrap().delivery_pending);
+            assert_eq!(selector.reset_revision(), Some(current));
+            assert_eq!(current, initial + 1);
+        }
+        selector.reset_revision = u64::MAX - 1;
+        selector.apply_compact(serde_json::from_value(poll(1001)).unwrap()).unwrap();
+        assert!(!selector.reset_control(&symbols[0]).unwrap().available);
+        assert_eq!(selector.reset_revision(), None);
+        selector.apply_compact(Action::Targets { symbols: Vec::new() }).unwrap();
+        assert_eq!(selector.reset_revision(), None);
+    }
+    #[test]
     fn reset_control_matches_symbol_control_without_private_mutation() {
         assert_reset_readonly(&Selector::default());
         for mode in ["single","shadow","redundant"] {
             let mut selector=Selector::default();
             let symbols=vec!["S0USDT".to_owned(),"S1USDT".to_owned()];
             let mut apply=|row:Value| {
+                let before = selector.reset_controls().map(|(s, v)| (s.to_owned(), v)).collect::<Vec<_>>();
+                let revision = selector.reset_revision().unwrap();
                 let outcome=selector.apply_compact(serde_json::from_value(row).unwrap()).unwrap();
+                let after = selector.reset_controls().map(|(s, v)| (s.to_owned(), v)).collect::<Vec<_>>();
+                let now = selector.reset_revision().unwrap();
+                assert!(now >= revision);
+                if before != after {
+                    assert!(now > revision, "unchanged revision after {} in {mode}", outcome.action);
+                }
                 assert_reset_readonly(&selector);outcome
             };
             apply(json!({"type":"configure","stream_id":"reset-control","mode":mode,"symbols":symbols,"wall_ms":1800000000000_i64,"monotonic_ms":0}));
