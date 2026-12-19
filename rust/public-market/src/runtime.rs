@@ -1270,7 +1270,7 @@ impl Runtime {
                 let configured=self.handoff_enabled();
                 let worker=self.workers.get_mut(&route).unwrap();if worker.generation!=generation||worker.token!=token{return Err("physical frame token mismatch".into())}
                 if configured {crate::reject_numeric_bookticker_fields(&payload)?;}
-                let tick=crate::parse_bookticker(&payload,clock.wall_ms,!worker.spot)?;
+                let tick = crate::checked_bookticker(&payload, clock.wall_ms, !worker.spot)?;
                 self.supplied+=1;
                 self.queue_age.record(processing.monotonic_ms-clock.monotonic_ms);self.source_age.record(processing.wall_ms-tick.source_ms);
                 if worker.spot {
@@ -1279,14 +1279,14 @@ impl Runtime {
                     }
                     if let Some(mut stages) = worker.spot_ingress.as_ref()
                         .and_then(|probe| probe.receive.as_ref()).and_then(|state| state.lock().ok()) {
-                        stages.dequeue(&tick.symbol, processing.monotonic_ms);
+                        stages.dequeue(tick.symbol, processing.monotonic_ms);
                     }
                     let mut row = json!({"type":"spot_raw","token":token,"generation":generation,"payload":null,"now_ms":processing.wall_ms,"receive_ms":clock.wall_ms});
                     row["payload"] = payload;
                     rows.push(row);
                 }
                 else {
-                    let membership=*self.memberships.get(&tick.symbol).ok_or("unsubscribed native frame")?;
+                    let membership=*self.memberships.get(tick.symbol).ok_or("unsubscribed native frame")?;
                     payload["_ptk_connection_id"]=json!(token);payload["_ptk_connection_generation"]=json!(generation);payload["run_time_ms"]=json!(clock.wall_ms);
                     let mut row = json!({"type":"feed","action":{"type":"raw_captured","route":route,"payload":null,"membership":membership,"serial":self.serials[&route],"wall_ms":processing.wall_ms,"monotonic_ms":processing.monotonic_ms,"ingress_clock":{"wall_ms":clock.wall_ms,"monotonic_ms":clock.monotonic_ms}}});
                     row["action"]["payload"] = payload;

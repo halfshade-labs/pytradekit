@@ -235,6 +235,23 @@ impl Selector {
     pub fn reset_control(&self,symbol:&str)->Option<ResetControl> {
         self.targets.contains(symbol).then(||ResetControl{epoch:self.epochs[symbol],available:self.available.get(symbol)==Some(&true)})
     }
+    /// Read reset_control for each active target in symbol order, without
+    /// projecting state or qualifying quotes. Retired symbols retain epochs.
+    pub fn reset_controls(&self) -> impl Iterator<Item = (&str, ResetControl)> {
+        let mut epochs = self.epochs.iter();
+        let mut availability = self.available.iter().peekable();
+        self.targets.iter().map(move |symbol| {
+            // Every target has an epoch, but availability may be absent.
+            let (_, &epoch) = epochs
+                .find(|(key, _)| *key == symbol)
+                .expect("active target missing its epoch");
+            while availability.next_if(|(key, _)| *key < symbol).is_some() {}
+            let available = availability
+                .next_if(|(key, _)| *key == symbol)
+                .is_some_and(|(_, value)| *value);
+            (symbol.as_str(), ResetControl { epoch, available })
+        })
+    }
     pub fn symbol_control(&self,symbol:&str)->Option<SymbolControl> {
         self.targets.contains(symbol).then(||SymbolControl{epoch:self.epochs[symbol],available:self.available.get(symbol)==Some(&true),delivery_pending:self.staged.get(symbol).is_some_and(|h|update(h)>*self.gated.get(symbol).unwrap_or(&-1))})
     }
@@ -632,7 +649,16 @@ pub struct BookTicker {
     pub symbol:String,pub bid:String,pub ask:String,pub bid_size:String,pub ask_size:String,
     pub source_ms:i64,pub receive_ms:i64,pub sequence:i64,pub provenance:String,
 }
-pub fn parse_bookticker(payload:&Value,received:i64,perpetual:bool)->Result<BookTicker>{
+// A native frame only needs the symbol and source time after validation.
+// Keep the same checks and errors as the owned conversion, including the
+// shared legacy numeric domain and the spot-only timestamp fallback.
+struct CheckedBookTicker<'a> {
+    symbol: &'a str,
+    source_ms: i64,
+    sequence: i64,
+    provenance: &'static str,
+}
+fn checked_bookticker(payload: &Value, received: i64, perpetual: bool) -> Result<CheckedBookTicker<'_>> {
     if !prices(payload) {return Err("malformed bookTicker prices or sizes".into())}
     let s=text(payload,"s").filter(|s|symbol_valid(s)).ok_or("invalid bookTicker symbol")?;
     let sequence=integer(payload,"u").filter(|u|*u>=0).ok_or("invalid bookTicker sequence")?;
@@ -640,6 +666,12 @@ pub fn parse_bookticker(payload:&Value,received:i64,perpetual:bool)->Result<Book
     // spot receive-time fallback only when both source fields are absent/null.
     let source_present=["E","T"].iter().any(|key|payload.get(*key).is_some_and(|v|!v.is_null()));
     let (source_ms,provenance)=match source(payload){Some(t)if t>0=>(t,"exchange"),None if !perpetual&&!source_present=>(received,"bn_spot_local_receive"),_=>return Err("missing perpetual exchange timestamp".into())};
+    Ok(CheckedBookTicker { symbol: s, source_ms, sequence, provenance })
+}
+
+pub fn parse_bookticker(payload:&Value,received:i64,perpetual:bool)->Result<BookTicker>{
+    let CheckedBookTicker { symbol: s, source_ms, sequence, provenance } =
+        checked_bookticker(payload, received, perpetual)?;
     let price=|field:&str|decimal_text(&payload[field]).ok_or_else(||"malformed bookTicker prices or sizes".to_owned());
     Ok(BookTicker{symbol:s.into(),bid:price("b")?,ask:price("a")?,bid_size:price("B")?,ask_size:price("A")?,source_ms,receive_ms:received,sequence,provenance:provenance.into()})
 }
@@ -715,11 +747,37 @@ mod selection_snapshot_tests {
     }
     fn assert_reset_readonly(selector:&Selector) {
         let before=scoped_snapshot_signature(selector);
+        let expected: Vec<_> = selector.targets.iter().map(|key| {
+            (key.as_str(), selector.reset_control(key).unwrap())
+        }).collect();
+        assert_eq!(selector.reset_controls().collect::<Vec<_>>(), expected);
         for symbol in selector.members.keys().map(String::as_str).chain(["UNKNOWN",""]) {
             let expected=selector.symbol_control(symbol).map(|s|(s.epoch,s.available));
             assert_eq!(expected,selector.reset_control(symbol).map(|s|(s.epoch,s.available)));
         }
         assert_eq!(before,scoped_snapshot_signature(selector));
+    }
+    #[test]
+    fn ordered_reset_controls_skip_retired_epochs_and_preserve_availability() {
+        let (_, mut selector, symbols) = poll_state_pair("shadow", MAX_SYMBOLS);
+        for symbol in symbols.iter().step_by(3) {
+            let row = raw("r0", "t0", 1, symbol, 1, 1, 0, 0);
+            selector.apply_compact(serde_json::from_value(row).unwrap()).unwrap();
+        }
+        selector.apply_compact(serde_json::from_value(poll(0)).unwrap()).unwrap();
+        assert!(selector.reset_controls().any(|(_, control)| control.available));
+        assert!(selector.reset_controls().any(|(_, control)| !control.available));
+        assert_reset_readonly(&selector);
+        for targets in [
+            symbols.iter().skip(1).step_by(2).cloned().collect(),
+            vec![],
+            symbols.iter().rev().cloned().collect(),
+        ] {
+            selector.apply_compact(Action::Targets { symbols: targets }).unwrap();
+            assert_reset_readonly(&selector);
+        }
+        assert_eq!(selector.reset_controls().count(), MAX_SYMBOLS);
+        assert!(selector.reset_controls().all(|(_, control)| control.epoch > 0));
     }
     #[test]
     fn reset_control_matches_symbol_control_without_private_mutation() {
@@ -1154,6 +1212,39 @@ mod review_bookticker_authority {
     const NOW:i64=1800000000000;
     fn payload()->Value {json!({"s":"ETHUSDT","u":100,"b":"100.125","a":"101.25","B":"2","A":"3","E":NOW})}
 
+    #[test]
+    fn checked_bookticker_borrows_validated_symbol_and_keeps_timestamp_provenance() {
+        let mut row = payload();
+        for (event, trade, perp, expected, provenance) in [
+            (json!(NOW - 2), json!(NOW - 3), true, NOW - 2, "exchange"),
+            (Value::Null, json!(NOW - 3), true, NOW - 3, "exchange"),
+            (Value::Null, Value::Null, false, NOW, "bn_spot_local_receive"),
+        ] {
+            row["E"] = event;
+            row["T"] = trade;
+            let view = checked_bookticker(&row, NOW, perp).unwrap();
+            assert!(std::ptr::eq(view.symbol, row["s"].as_str().unwrap()));
+            assert_eq!((view.source_ms, view.sequence, view.provenance), (expected, 100, provenance));
+            let owned = parse_bookticker(&row, NOW, perp).unwrap();
+            assert_eq!(owned.symbol, view.symbol);
+            assert_eq!(owned.provenance, provenance);
+            assert_eq!((owned.source_ms, owned.receive_ms, owned.sequence), (expected, NOW, 100));
+        }
+        for (field, value, expected) in [
+            ("B", json!("0"), "malformed bookTicker prices or sizes"),
+            ("a", json!("99"), "malformed bookTicker prices or sizes"),
+            ("s", json!("ethusdt"), "invalid bookTicker symbol"),
+            ("u", json!(-1), "invalid bookTicker sequence"),
+            ("E", json!(false), "missing perpetual exchange timestamp"),
+        ] {
+            let mut bad = payload();
+            bad[field] = value;
+            for perpetual in [false, true] {
+                assert_eq!(checked_bookticker(&bad, NOW, perpetual).err().as_deref(), Some(expected));
+                assert_eq!(parse_bookticker(&bad, NOW, perpetual).err().as_deref(), Some(expected));
+            }
+        }
+    }
     #[test]
     fn review_numeric_bbo_accepted_decimal_text_never_panics() {
         for field in ["b","a","B","A"] {
