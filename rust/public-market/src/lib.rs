@@ -68,6 +68,9 @@ pub struct Route {
     pub route: String, pub slot: u8, pub token: String, pub generation: u64,
     pub connected: bool, pub replacement: bool,
     #[serde(default)] pub applied: BTreeSet<String>,
+    // The weak reference identifies the installed subscription set without
+    // keeping retired descriptors alive. Arc::make_mut severs this identity.
+    #[serde(skip)] applied_from: std::sync::Weak<RouteControl>,
     #[serde(skip)] serial: u64,
     #[serde(skip)] synced_serial: u64,
     #[serde(skip)] quotes: BTreeMap<String, ImmutableQuote>,
@@ -91,7 +94,7 @@ impl From<Route> for RouteControl {
     fn from(route:Route)->Self {Self{route:route.route,slot:route.slot,token:route.token,generation:route.generation,connected:route.connected,replacement:route.replacement,applied:route.applied}}
 }
 impl RouteControl {
-    fn into_route(self)->Route {Route{route:self.route,slot:self.slot,token:self.token,generation:self.generation,connected:self.connected,replacement:self.replacement,applied:self.applied,serial:0,synced_serial:0,quotes:BTreeMap::new(),high:BTreeMap::new(),pending:VecDeque::new()}}
+    fn into_route(self)->Route {Route{route:self.route,slot:self.slot,token:self.token,generation:self.generation,connected:self.connected,replacement:self.replacement,applied:self.applied,applied_from:Default::default(),serial:0,synced_serial:0,quotes:BTreeMap::new(),high:BTreeMap::new(),pending:VecDeque::new()}}
 }
 #[derive(Deserialize)]
 #[serde(tag="type", deny_unknown_fields)]
@@ -313,22 +316,38 @@ impl Selector {
     /// Reapply decoded physical truth at every synchronization boundary.
     /// An unchanged descriptor may still restore a separately changed route.
     pub fn apply_route_control_ref(&mut self,control:&RouteControl)->Result<()> {
+        self.apply_borrowed_control(control, None)
+    }
+    /// Reapply physical truth while avoiding repeated comparisons of every
+    /// subscribed symbol when the same immutable descriptor is still installed.
+    pub fn apply_shared_route_control(&mut self, control: &Arc<RouteControl>) -> Result<()> {
+        self.apply_borrowed_control(control, Some(control))
+    }
+    fn apply_borrowed_control(&mut self, control: &RouteControl, shared: Option<&Arc<RouteControl>>) -> Result<()> {
         if let Some(failure)=&self.first_failure{return Err(failure.clone())}
         let result=if !self.started||self.stopped {Err("selector unconfigured or stopped".into())}else{
-            self.update_route_control_ref(control)
+            self.update_route_control_ref(control, shared)
         };
         self.retain_failure(result)
     }
-    fn update_route_control_ref(&mut self,state:&RouteControl)->Result<()> {
+    fn update_route_control_ref(&mut self, state: &RouteControl, shared: Option<&Arc<RouteControl>>) -> Result<()> {
         self.validate_route_fields(state.slot,&state.route,&state.token,state.generation)?;
         if let Some(r)=self.routes.iter_mut().find(|r|r.route==state.route) {
             // Existing slots remain immutable, matching the owned Route API.
             if r.token!=state.token {r.token.clone_from(&state.token);}
             r.generation=state.generation;r.connected=state.connected;r.replacement=state.replacement;
-            if r.applied!=state.applied {r.applied.clone_from(&state.applied);}
+            let same_set = shared.is_some_and(|current| {
+                r.applied_from.upgrade().is_some_and(|last| Arc::ptr_eq(&last, current))
+            });
+            if !same_set {
+                if r.applied != state.applied { r.applied.clone_from(&state.applied); }
+                r.applied_from = shared.map(Arc::downgrade).unwrap_or_default();
+            }
         }else{
             if self.routes.len()>=3{return Err("route capacity exceeded".into())}
-            self.routes.push(state.clone().into_route());
+            let mut route = state.clone().into_route();
+            route.applied_from = shared.map(Arc::downgrade).unwrap_or_default();
+            self.routes.push(route);
         }
         Ok(())
     }
@@ -350,6 +369,7 @@ impl Selector {
             // Slot validation is repeated, but an existing route's slot remains
             // immutable exactly as in the original Route action.
             if r.token!=state.token||r.generation!=state.generation||r.connected!=state.connected||r.applied!=state.applied||r.replacement!=state.replacement {
+                r.applied_from = Default::default();
                 r.token=state.token;r.generation=state.generation;r.connected=state.connected;r.applied=state.applied;r.replacement=state.replacement;
             }
         }else{if self.routes.len()>=3{return Err("route capacity exceeded".into())}self.routes.push(state);}
@@ -658,7 +678,10 @@ impl Selector {
                         self.validate_route_identity(&state)?;
                         // Preserve the original unconditional assignment path
                         // as the full-output API and compact-sync oracle.
-                        if let Some(r)=self.routes.iter_mut().find(|r|r.route==state.route) {r.token=state.token;r.generation=state.generation;r.connected=state.connected;r.applied=state.applied;r.replacement=state.replacement;}
+                        if let Some(r)=self.routes.iter_mut().find(|r|r.route==state.route) {
+                            r.applied_from = Default::default();
+                            r.token=state.token;r.generation=state.generation;r.connected=state.connected;r.applied=state.applied;r.replacement=state.replacement;
+                        }
                         else {if self.routes.len()>=3{return Err("route capacity exceeded".into())} self.routes.push(state);}
                         "route"
                     },
@@ -799,7 +822,11 @@ mod selection_snapshot_tests {
         }).collect()
     }
     fn same(reference:&Selector,thin:&Selector) {
-        // Every production field is covered below, including skipped Route caches.
+        // The allocation identity can differ. Any live set must match the
+        // actual subscriptions, independently on each side of the comparison.
+        for r in reference.routes.iter().chain(&thin.routes) {
+            if let Some(c) = r.applied_from.upgrade() { assert_eq!(r.applied, c.applied); }
+        }
         // Only test reference flags, route_state_constructions, reference_clone_count
         // and selection_quote_clones are excluded; call/sweep traces still match.
         assert_eq!(reference.state(),thin.state());assert_eq!(reference.diagnostics(),thin.diagnostics());assert_eq!(caches(reference),caches(thin));
@@ -1251,6 +1278,85 @@ mod selection_snapshot_tests {
             assert_eq!(owned.first_failure.as_deref(),Some("invalid route identity"));
         }
     }
+    #[test]
+    fn shared_control_restores_applied_sets_after_every_writer_and_retirement() {
+        for mode in ["single", "shadow", "redundant"] {
+            let (mut owned, mut shared, symbols) = selected_quote_pair(mode, 22);
+            let descriptor = |row| {
+                let Action::Route { state } = serde_json::from_value(row).unwrap() else {
+                    panic!("expected route")
+                };
+                RouteControl::from(state)
+            };
+            let mut control = Arc::new(descriptor(route("r0", 0, "t0", 1, false, &symbols)));
+            let apply = |a: &mut Selector, b: &mut Selector, c: &Arc<RouteControl>| {
+                let expected = a.apply_route_control_ref(c);
+                assert_eq!(expected, b.apply_shared_route_control(c));
+                same(a, b);
+            };
+            for s in &symbols {
+                action(&mut owned, &mut shared, raw("r0", "t0", 1, s, 7, 1, 0, 0));
+            }
+            for writer in ["action", "borrowed", "owned", "shared", "retire"] {
+                apply(&mut owned, &mut shared, &control);
+                apply(&mut owned, &mut shared, &control);
+                let row = route("r0", 0, "other", 2, true, &symbols[..1]);
+                match writer {
+                    "action" => { action(&mut owned, &mut shared, row); }
+                    "borrowed" => {
+                        let other = descriptor(row);
+                        owned.apply_route_control_ref(&other).unwrap();
+                        shared.apply_route_control_ref(&other).unwrap();
+                    }
+                    "owned" => {
+                        owned.apply_route_control(descriptor(row.clone())).unwrap();
+                        shared.apply_route_control(descriptor(row)).unwrap();
+                    }
+                    "shared" => apply(&mut owned, &mut shared, &Arc::new(descriptor(row))),
+                    _ => {
+                        owned.retire_route_control("r0").unwrap();
+                        shared.retire_route_control("r0").unwrap();
+                    }
+                }
+                same(&owned, &shared);
+                apply(&mut owned, &mut shared, &control);
+                let r = shared.routes.iter().find(|r| r.route == "r0").unwrap();
+                assert_eq!(r.applied, control.applied);
+                assert_eq!(r.token, control.token);
+            }
+            // Even with one strong owner, copy-on-write must invalidate the set.
+            let weak = Arc::downgrade(&control);
+            Arc::make_mut(&mut control).applied.remove(&symbols[0]);
+            assert!(weak.upgrade().is_none());
+            apply(&mut owned, &mut shared, &control);
+            let original = Arc::clone(&control);
+            Arc::make_mut(&mut control).applied.clear();
+            apply(&mut owned, &mut shared, &control);
+            apply(&mut owned, &mut shared, &original);
+            action(&mut owned, &mut shared, json!({"type":"close"}));
+            apply(&mut owned, &mut shared, &original);
+            assert_eq!(shared.first_failure.as_deref(), Some("selector unconfigured or stopped"));
+        }
+    }
+
+    #[test]
+    fn shared_route_cannot_bypass_identity_validation_or_failure_latch() {
+        let (mut owned, mut shared, symbols) = selected_quote_pair("single", 2);
+        let Action::Route { state } = serde_json::from_value(
+            route("r0", 0, "t0", 1, false, &symbols),
+        ).unwrap() else { unreachable!() };
+        let valid = Arc::new(RouteControl::from(state));
+        let mut invalid = Arc::clone(&valid);
+        Arc::make_mut(&mut invalid).slot = 1;
+        let mut fresh = Selector::default();
+        assert_eq!(fresh.apply_shared_route_control(&valid).unwrap_err(), "selector unconfigured or stopped");
+        for control in [&valid, &valid, &invalid, &valid] {
+            assert_eq!(owned.apply_route_control_ref(control), shared.apply_shared_route_control(control));
+            same(&owned, &shared);
+        }
+        assert_eq!(shared.first_failure.as_deref(), Some("invalid route identity"));
+    }
+
     #[test]
     fn shared_highwater_still_requires_current_membership_route_and_freshness() {
         for mode in ["single", "shadow", "redundant"] {
