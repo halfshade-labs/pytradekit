@@ -242,3 +242,10 @@ diagnostics, or move the payload into the same `Action::RawCaptured`.
 `Selector::gate_compact` borrows a frame during the final delivery check.
 It shares Gate's clock, qualification, selection, retirement and failure
 handling. The caller may use the original frame only after acceptance.
+
+The selector captures the feed ID, symbol epoch, physical route and ingress
+serial when it queues a transition. The queue and delivered high-water mark
+keep the immutable quote with those captured fields. Poll still checks each
+transition against current route ownership, membership and freshness before
+returning an independent frame. Diagnostics reconstruct the same stamped
+values even after a route changes or a caller modifies its returned frame.

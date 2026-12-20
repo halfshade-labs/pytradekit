@@ -210,6 +210,59 @@ fn coverage_expiry(v: &Value, clock: Clock) -> Option<i64> {
         .checked_add(AGE)?
         .checked_sub(source_age.max(receive_age).max(0))
 }
+
+// Capture the route and epoch at selection, even if delivery is delayed.
+// The outbox and delivered high-water mark retain the original immutable
+// quote. Each caller still gets an independent, fully stamped value.
+#[cfg_attr(test, derive(Debug, Clone))]
+enum Delivery {
+    Stamped {
+        quote: ImmutableQuote,
+        feed: String,
+        epoch: u64,
+        route: String,
+        serial: u64,
+    },
+    // Keep the frozen eager selector's original frame as the oracle.
+    #[cfg(test)]
+    Eager(Value),
+}
+impl Delivery {
+    // The four delivery fields never overwrite the exchange update ID.
+    fn sequence(&self) -> i64 {
+        match self {
+            Self::Stamped { quote, .. } => update(quote),
+            #[cfg(test)]
+            Self::Eager(value) => update(value),
+        }
+    }
+    fn materialize(&self) -> Value {
+        match self {
+            Self::Stamped { quote, feed, epoch, route, serial } => {
+                let mut frame = quote.owned();
+                frame["_ptk_logical_feed_id"] = json!(feed);
+                frame["_ptk_symbol_epoch"] = json!(epoch);
+                frame["_ptk_physical_route"] = json!(route);
+                frame["_ptk_ingress_serial"] = json!(serial);
+                frame
+            }
+            #[cfg(test)]
+            Self::Eager(value) => value.clone(),
+        }
+    }
+}
+impl Serialize for Delivery {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        self.materialize().serialize(serializer)
+    }
+}
+#[cfg(test)]
+impl PartialEq for Delivery {
+    fn eq(&self, other: &Self) -> bool {
+        self.materialize() == other.materialize()
+    }
+}
+
 #[derive(Default)]
 pub struct Selector {
     reset_revision: u64,
@@ -217,7 +270,7 @@ pub struct Selector {
     targets: BTreeSet<String>, members: BTreeMap<String,u64>, epochs: BTreeMap<String,u64>,
     routes: Vec<Route>, available: BTreeMap<String,bool>, selected: BTreeMap<String,String>,
     observed: BTreeMap<String,ImmutableQuote>, primary: BTreeMap<String,ImmutableQuote>, staged: BTreeMap<String,ImmutableQuote>,
-    enqueued: BTreeMap<String,ImmutableQuote>, gated: BTreeMap<String,i64>, outbox: VecDeque<Value>,
+    enqueued: BTreeMap<String,Delivery>, gated: BTreeMap<String,i64>, outbox: VecDeque<Delivery>,
     gap_fenced: BTreeSet<String>, coverage: BTreeMap<String,i64>,
     rejections: BTreeMap<String,u64>, delivery_drops: u64, ingress_drops: u64,
     clock: Option<Clock>,
@@ -233,6 +286,16 @@ pub struct Selector {
     // Explicit selected-quote clone sites only, not allocator or nested Route copies.
     #[cfg(test)] selection_quote_clones:usize,
 }
+
+// Updates to an existing symbol leave the key allocation in place.
+fn store_symbol<T>(map: &mut BTreeMap<String, T>, symbol: &str, value: T) {
+    if let Some(slot) = map.get_mut(symbol) {
+        *slot = value;
+    } else {
+        map.insert(symbol.to_owned(), value);
+    }
+}
+
 impl Selector {
     /// Equal revisions on this same selector guarantee identical reset controls.
     /// Delivery watermarks, quote contents and freshness checks are not cached.
@@ -450,6 +513,18 @@ impl Selector {
             }
         }
     }
+    fn extend_coverage(&mut self, s: &str, expiry: i64) {
+        if let Some(until) = self.coverage.get_mut(s) {
+            *until = (*until).max(expiry);
+        } else {
+            self.coverage.insert(s.to_owned(), expiry);
+        }
+    }
+    fn staged_sequence(&self, symbol: &str) -> Option<i64> {
+        self.staged.get(symbol)
+            .map(|q| update(q))
+            .or_else(|| self.enqueued.get(symbol).map(Delivery::sequence))
+    }
     fn select_symbol(&mut self, clock: Clock, publish: bool, s: &str) {
         let current = self.selected.get(s);
         let mut chosen = None;
@@ -483,17 +558,12 @@ impl Selector {
         }
         self.set_available(s, true);
         self.gap_fenced.remove(s);
-        if let Some(until) = self.coverage.get_mut(s) {
-            *until = (*until).max(expiry);
-        } else {
-            self.coverage.insert(s.to_owned(), expiry);
-        }
+        self.extend_coverage(s, expiry);
         if !publish { return }
-        let high = self.staged.get(s).or_else(|| self.enqueued.get(s));
-        if high.is_some_and(|h| sequence <= update(h)) { return }
+        if self.staged_sequence(s).is_some_and(|h| sequence <= h) { return }
         let route = &self.routes[index];
         #[cfg(test)] { self.selection_quote_clones += 1; }
-        self.staged.insert(s.to_owned(), route.quotes[s].share());
+        store_symbol(&mut self.staged, s, route.quotes[s].share());
         if self.outbox.len() >= CAPACITY * 3 {
             self.delivery_drops += 1;
             self.epoch(s);
@@ -501,12 +571,13 @@ impl Selector {
             return;
         }
         #[cfg(test)] { self.selection_quote_clones += 1; }
-        let mut frame = route.quotes[s].owned();
-        frame["_ptk_logical_feed_id"] = json!(self.stream);
-        frame["_ptk_symbol_epoch"] = json!(self.epochs[s]);
-        frame["_ptk_physical_route"] = json!(route.route);
-        frame["_ptk_ingress_serial"] = json!(route.serial);
-        self.outbox.push_back(frame);
+        self.outbox.push_back(Delivery::Stamped {
+            quote: route.quotes[s].share(),
+            feed: self.stream.clone(),
+            epoch: self.epochs[s],
+            route: route.route.clone(),
+            serial: route.serial,
+        });
     }
     #[cfg(test)]
     fn select_eager_reference(&mut self, clock: Clock, publish: bool, scope: Option<&str>) {
@@ -531,15 +602,15 @@ impl Selector {
             self.gap_fenced.remove(&s);
             self.coverage.entry(s.clone()).and_modify(|v|*v=(*v).max(expiry)).or_insert(expiry);
             if !publish { continue }
-            let high=self.staged.get(&s).or_else(||self.enqueued.get(&s));
-            if high.is_some_and(|h|update(&quote)<=update(h)) { continue }
+            let high=self.staged.get(&s).map(|v| update(v)).or_else(||self.enqueued.get(&s).map(Delivery::sequence));
+            if high.is_some_and(|h|update(&quote)<=h) { continue }
             self.selection_quote_clones+=1;
             self.staged.insert(s.clone(),ImmutableQuote::new(quote.clone()));
             if self.outbox.len()>=CAPACITY*3 { self.delivery_drops+=1; self.epoch(&s); self.reject("delivery_outbox_full"); continue }
             let mut frame=quote;
             frame["_ptk_logical_feed_id"]=json!(self.stream); frame["_ptk_symbol_epoch"]=json!(self.epochs[&s]);
             frame["_ptk_physical_route"]=json!(route_id); frame["_ptk_ingress_serial"]=json!(serial);
-            self.outbox.push_back(frame);
+            self.outbox.push_back(Delivery::Eager(frame));
         }
     }
     fn reason(&self,route: &Route,v: &Value,clock: Clock) -> Option<&'static str> {
@@ -578,16 +649,29 @@ impl Selector {
             return Ok(());
         };
         let v=ImmutableQuote::new(v);
-        self.routes[i].quotes.insert(s.clone(),v.share()); self.routes[i].high.insert(s.clone(),v.share());
-        if self.observed.get(&s).is_none_or(|h|update(&v)>update(h)&&source(&v)>=source(h)) { self.observed.insert(s.clone(),v.share()); }
-        if self.routes[i].slot==0 && !self.routes[i].replacement { self.primary.insert(s.clone(),v); }
+        store_symbol(&mut self.routes[i].quotes, &s, v.share());
+        store_symbol(&mut self.routes[i].high, &s, v.share());
+        if self.observed.get(&s).is_none_or(|h| update(&v) > update(h) && source(&v) >= source(h)) {
+            store_symbol(&mut self.observed, &s, v.share());
+        }
+        if self.routes[i].slot == 0 && !self.routes[i].replacement {
+            store_symbol(&mut self.primary, &s, v);
+        }
         if self.contributes(&self.routes[i]) {
             if self.coverage.get(&s).is_some_and(|until|clock.monotonic_ms>*until) {self.unavailable(&s);}
             self.set_available(&s, true);
-            self.coverage.entry(s.clone()).and_modify(|v|*v=(*v).max(expiry)).or_insert(expiry);
-            let now=self.clock.unwrap_or(clock);
-            if fresh(&self.routes[i].quotes[&s],now) {self.select(now,true,Some(&s));}
-            else {let quote=self.routes[i].quotes[&s].share();if self.staged.get(&s).or_else(||self.enqueued.get(&s)).is_none_or(|h|update(&quote)>update(h)){self.epoch(&s);self.staged.insert(s.clone(),quote);self.reject("expired_transition");}}
+            self.extend_coverage(&s, expiry);
+            let now = self.clock.unwrap_or(clock);
+            if fresh(&self.routes[i].quotes[&s], now) {
+                self.select(now, true, Some(&s));
+            } else {
+                let quote = self.routes[i].quotes[&s].share();
+                if self.staged_sequence(&s).is_none_or(|h| update(&quote) > h) {
+                    self.epoch(&s);
+                    store_symbol(&mut self.staged, &s, quote);
+                    self.reject("expired_transition");
+                }
+            }
         }
         Ok(())
     }
@@ -602,16 +686,28 @@ impl Selector {
     }
     fn flush(&mut self,clock: Clock,capacity: usize) -> Vec<Value> {
         let mut frames=Vec::new();
-        while let Some(v)=self.outbox.pop_front() {
-            let s=text(&v,"s").unwrap().to_owned();
-            if !self.delivery_current(&v,clock) { self.delivery_drops+=1; self.retire_transition(&v); continue }
-            if self.enqueued.get(&s).is_some_and(|h|update(&v)<=update(h)) {continue}
-            if frames.len()>=capacity {
-                self.delivery_drops+=1; self.reject("output_full");
-                for r in &mut self.routes {r.quotes.remove(&s);}
-                self.unavailable(&s); continue
+        while let Some(delivery) = self.outbox.pop_front() {
+            let v = delivery.materialize();
+            let s = text(&v, "s").unwrap();
+            if !self.delivery_current(&v, clock) {
+                self.delivery_drops += 1;
+                self.retire_transition(&v);
+                continue;
             }
-            self.enqueued.insert(s,ImmutableQuote::new(v.clone())); frames.push(v);
+            if self.enqueued.get(s).is_some_and(|h| update(&v) <= h.sequence()) {
+                continue;
+            }
+            if frames.len() >= capacity {
+                self.delivery_drops += 1;
+                self.reject("output_full");
+                for r in &mut self.routes {
+                    r.quotes.remove(s);
+                }
+                self.unavailable(s);
+                continue;
+            }
+            store_symbol(&mut self.enqueued, s, delivery);
+            frames.push(v);
         }
         frames
     }
@@ -1492,7 +1588,7 @@ mod selection_snapshot_tests {
             let (mut eager,mut borrowed,symbols)=selected_quote_pair(mode,2);
             for symbol in &symbols {action(&mut eager,&mut borrowed,raw("r0","t0",1,symbol,1,1,0,0));}
             action(&mut eager,&mut borrowed,json!({"type":"snapshot","wall_ms":1800000000000_i64,"monotonic_ms":0}));assert_eq!(borrowed.outbox.len(),2);
-            let frame=borrowed.outbox[0].clone();let mut full=poll(0);full["output_capacity"]=json!(0);
+            let frame=borrowed.outbox[0].materialize();let mut full=poll(0);full["output_capacity"]=json!(0);
             assert!(action(&mut eager,&mut borrowed,full).frames.is_empty());assert_eq!(borrowed.rejections.get("output_full"),Some(&2));assert!(borrowed.available.values().all(|available|!*available));
             assert_eq!(action(&mut eager,&mut borrowed,gate(frame,0)).accepted,Some(false));
             let (mut eager,mut borrowed,symbols)=selected_quote_pair(mode,2);
@@ -2114,6 +2210,72 @@ mod immutable_quote_tests {
         }
         same(eager,shared); actual
     }
+    #[test]
+    fn queued_delivery_keeps_its_stamp_and_materializes_one_owned_frame() {
+        let symbols = vec!["ETHUSDT".to_owned()];
+        let mut selector = Selector::default();
+        let apply = |selector: &mut Selector, action: Value| {
+            selector.apply_compact(serde_json::from_value(action).unwrap()).unwrap()
+        };
+        apply(&mut selector, configure("shadow", &symbols));
+        apply(&mut selector, route("r0", 0, "t0", 1, &symbols));
+        let mut input = captured("r0", "t0", 1, "ETHUSDT", 100, 1, 0, 0, 0);
+        for field in ["_ptk_logical_feed_id", "_ptk_physical_route",
+                      "_ptk_ingress_serial", "_ptk_symbol_epoch"] {
+            input["payload"][field] = json!({"prior":true});
+        }
+        reset_counts();
+        apply(&mut selector, input);
+        selector.apply_compact(Action::Snapshot { clock: clock(0) }).unwrap();
+        assert_eq!(selector.outbox.len(), 1);
+        assert_eq!(counts()[0], 0, "staging should retain the immutable payload");
+        let epoch = selector.epochs["ETHUSDT"];
+        let mut delivered = apply(&mut selector, poll(0)).frames;
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(counts()[0], 1);
+        let original = delivered[0].clone();
+        assert_eq!(original["_ptk_logical_feed_id"], "immutable-quote");
+        assert_eq!(original["_ptk_physical_route"], "r0");
+        assert_eq!(original["_ptk_symbol_epoch"], epoch);
+        assert_eq!(original["_ptk_ingress_serial"], 0);
+        delivered[0]["extra"]["retained"][2] = json!("changed");
+        delivered[0]["_ptk_ingress_serial"] = json!(98);
+        let diagnostic = selector.diagnostics();
+        assert_eq!(diagnostic["enqueued"]["ETHUSDT"], original);
+        assert_eq!(diagnostic["staged"]["ETHUSDT"]["_ptk_symbol_epoch"], json!({"prior":true}));
+        assert_eq!(diagnostic["staged"]["ETHUSDT"]["extra"]["retained"][2], "exact");
+        assert!(selector.gate_compact(&original, clock(0)).unwrap());
+    }
+
+    #[test]
+    fn deferred_delivery_keeps_each_pending_update_across_retirement() {
+        let symbols = vec!["ETHUSDT".to_owned()];
+        let mut selector = Selector::default();
+        let apply = |selector: &mut Selector, row: Value| {
+            selector.apply_compact(serde_json::from_value(row).unwrap()).unwrap()
+        };
+        apply(&mut selector, configure("single", &symbols));
+        apply(&mut selector, route("r0", 0, "t0", 1, &symbols));
+        for i in 1..=3 {
+            apply(&mut selector, captured("r0", "t0", 1, "ETHUSDT", i, 1, 0, i, i));
+        }
+        selector.apply_compact(Action::Snapshot { clock: clock(3) }).unwrap();
+        let queued = serde_json::to_value(&selector.outbox).unwrap();
+        assert_eq!(queued.as_array().unwrap().iter().map(update).collect::<Vec<_>>(), [1, 2, 3]);
+        let frames = apply(&mut selector, poll(3)).frames;
+        assert_eq!(serde_json::to_value(&frames).unwrap(), queued);
+        assert_eq!(selector.diagnostics()["enqueued"]["ETHUSDT"], frames[2]);
+        apply(&mut selector, captured("r0", "t0", 1, "ETHUSDT", 4, 1, 0, 4, 4));
+        selector.apply_compact(Action::Snapshot { clock: clock(4) }).unwrap();
+        let before = serde_json::to_value(&selector.outbox).unwrap();
+        apply(&mut selector, route("r0", 0, "t1", 2, &symbols));
+        assert_eq!(serde_json::to_value(&selector.outbox).unwrap(), before);
+        assert_eq!(before[0]["_ptk_connection_id"], "t0");
+        assert!(apply(&mut selector, poll(4)).frames.is_empty());
+        assert_eq!(selector.delivery_drops, 1);
+        assert_eq!(selector.diagnostics()["enqueued"]["ETHUSDT"], frames[2]);
+    }
+
     #[test]
     fn immutable_quote_handle_clone_share_and_frame_isolation() {
         let value=payload("ETHUSDT","t0",1,100,0);
