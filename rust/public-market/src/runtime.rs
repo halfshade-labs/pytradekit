@@ -544,13 +544,8 @@ pub enum PerpetualRetry {
 struct BinanceDiagnostics {
     retries: [[AtomicU64; 2]; PerpetualRetry::Worker as usize + 1],
     primary: ProbeCounters,
-    secondary: Option<SecondaryProbes>,
-}
-
-#[derive(Default)]
-struct SecondaryProbes {
-    shadow: ProbeCounters,
-    spot: ProbeCounters,
+    shadow: Option<ProbeCounters>,
+    spot: Option<ProbeCounters>,
 }
 
 impl BinanceDiagnostics {
@@ -558,8 +553,8 @@ impl BinanceDiagnostics {
         if symbols <= 1 { return None; }
         match (spot, slot) {
             (false, 0) => Some((PRIMARY_IDLE, &self.primary)),
-            (false, 1) => Some((SHADOW_IDLE, &self.secondary.as_ref()?.shadow)),
-            (true, 0) => Some((SPOT_IDLE, &self.secondary.as_ref()?.spot)),
+            (false, 1) => Some((SHADOW_IDLE, self.shadow.as_ref()?)),
+            (true, 0) => Some((SPOT_IDLE, self.spot.as_ref()?)),
             _ => None,
         }
     }
@@ -610,11 +605,11 @@ impl Control {
     }
 
     pub fn shadow_probe_counts(&self) -> Option<IdleProbeCounts> {
-        Some(self.binance_diagnostics.as_ref()?.secondary.as_ref()?.shadow.counts())
+        Some(self.binance_diagnostics.as_ref()?.shadow.as_ref()?.counts())
     }
 
     pub fn spot_probe_counts(&self) -> Option<IdleProbeCounts> {
-        Some(self.binance_diagnostics.as_ref()?.secondary.as_ref()?.spot.counts())
+        Some(self.binance_diagnostics.as_ref()?.spot.as_ref()?.counts())
     }
 }
 
@@ -623,7 +618,9 @@ fn only_configured_multi_symbol_binance_routes_get_staggered_idle_probes() {
     let mut counts = BinanceDiagnostics::default();
     assert!(counts.idle_probe(false, 1, 22).is_none());
     assert!(counts.idle_probe(true, 0, 22).is_none());
-    counts.secondary = Some(SecondaryProbes::default());
+    counts.spot = Some(ProbeCounters::default());
+    assert!(counts.idle_probe(false, 1, 22).is_none());
+    counts.shadow = Some(ProbeCounters::default());
     for (spot, slot, seconds) in [(false, 0, 10), (true, 0, 15), (false, 1, 20)] {
         assert!(counts.idle_probe(spot, slot, 0).is_none());
         assert!(counts.idle_probe(spot, slot, 1).is_none());
@@ -1165,8 +1162,9 @@ impl Runtime {
         Self::configured_recovery(settings, native_spot, probe, false)
     }
 
-    /// Same configured shadow policy, with independent idle probes for the
-    /// multi-symbol Binance shadow and spot routes. Other venues are unchanged.
+    /// Configured single and shadow sessions probe each subscribed multi-symbol
+    /// Binance route independently. Single sessions also rotate slot zero
+    /// on the normal schedule, with the existing promotion checks.
     pub fn start_configured_with_binance_recovery(
         settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe,
     ) -> Result<Self> {
@@ -1179,7 +1177,8 @@ impl Runtime {
         let mode = select_ingress_mode(std::env::var_os("CEA_NATIVE_INGRESS_COOPERATE").as_deref(), true)?;
         let policy = LifecyclePolicy {
             spot_dns: true,
-            perpetual_recovery: settings.mode == "shadow",
+            perpetual_recovery: settings.mode == "shadow"
+                || (probe_secondary && settings.mode == "single"),
             probe_secondary,
             ..LifecyclePolicy::default()
         };
@@ -1236,7 +1235,9 @@ impl Runtime {
         }
         if lifecycle.perpetual_recovery {
             control.binance_diagnostics = Some(Arc::new(BinanceDiagnostics {
-                secondary: lifecycle.probe_secondary.then(SecondaryProbes::default),
+                shadow: (lifecycle.probe_secondary && settings.mode == "shadow")
+                    .then(ProbeCounters::default),
+                spot: lifecycle.probe_secondary.then(ProbeCounters::default),
                 ..BinanceDiagnostics::default()
             }));
         }
@@ -1731,7 +1732,12 @@ impl Runtime {
         if let Some((route,slot))=self.workers.iter().find(|(_,w)|w.replacement&&self.lifecycle.rotation.expired(w.created_ms,now)).map(|(id,w)|(id.clone(),w.slot)){
             let rows=self.detach_handoff(vec![route])?;if let Some(old)=self.workers.values_mut().find(|w|!w.spot&&!w.replacement&&w.slot==slot){old.due_ms=self.lifecycle.rotation.retry_due(now);}return Ok(Received::Rows(rows))
         }
-        if self.retiring.is_empty()&&self.settings.mode!="single"&&!self.settings.perpetual_symbols.is_empty()&&!self.workers.values().any(|w|w.replacement){
+        // Single mode normally rotates only on an explicit request. A configured
+        // recovery session warms the same slot without starting a shadow.
+        let scheduled = self.settings.mode != "single" || self.lifecycle.perpetual_recovery;
+        if scheduled && self.retiring.is_empty() && !self.settings.perpetual_symbols.is_empty()
+            && !self.workers.values().any(|w| w.replacement)
+        {
             if let Some(slot)=self.workers.values().filter(|w|!w.spot&&!w.replacement&&self.lifecycle.rotation.due(w.due_ms,now)).min_by_key(|w|w.due_ms).map(|w|w.slot){self.rotate(slot)?;}
         }
         }
@@ -2102,6 +2108,55 @@ mod lifecycle_tests {
             fixture.quiet(&mut runtime);runtime.shutdown().unwrap();assert_eq!(runtime.accounting()["workers"],0);
         }
     }
+    #[test]
+    fn configured_single_rotates_only_its_primary_after_qualified_input() {
+        let fixture = Fixture::start(0, 0);
+        fixture.withhold.store(true, Ordering::Release);
+        let mut runtime = Runtime::start_configured_with_binance_recovery(
+            fixture.settings("single"), Default::default(), SpotProbe::Off,
+        ).unwrap();
+        let mut selector = selector("single");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while runtime.workers.values().any(|w| !w.connected) {
+            assert!(Instant::now() < deadline);
+            drive(&mut runtime, &mut selector);
+        }
+        let old = runtime.workers.iter().find(|(_, w)| !w.spot).unwrap().0.clone();
+        let primary = runtime.workers.get_mut(&old).unwrap();
+        assert_eq!(primary.due_ms - primary.created_ms, 79_200_000);
+        primary.due_ms = 0;
+        // The replacement is acknowledged but lacks quotes. The old route must stay.
+        let replacement = loop {
+            drive(&mut runtime, &mut selector);
+            assert!(runtime.workers[&old].connected);
+            if let Some((id, _)) = runtime.workers.iter().find(|(_, w)| w.replacement && w.connected) {
+                break id.clone();
+            }
+            assert!(Instant::now() < deadline, "no scheduled replacement");
+        };
+        assert!(runtime.control.promotion.lock().unwrap().is_none());
+        assert_eq!(runtime.workers.len(), 3);
+        fixture.withhold.store(false, Ordering::Release);
+        while runtime.workers.contains_key(&old) {
+            assert!(Instant::now() < deadline);
+            drive(&mut runtime, &mut selector);
+            assert!(runtime.workers.values().all(|w| w.slot == 0));
+        }
+        let active = &runtime.workers[&replacement];
+        assert!(active.connected && !active.replacement && !active.spot);
+        assert!(active.due_ms >= active.created_ms + 79_200_000);
+        assert_eq!(runtime.workers.len(), 2);
+        assert!(!fixture.arrivals.lock().unwrap().iter().any(|(p, _, _)| p == "/perp1"));
+        fixture.quiet(&mut runtime);
+        runtime.request_handoff_shutdown().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !runtime.handoff_shutdown_ready().unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        runtime.shutdown().unwrap();
+    }
+
     #[test]
     fn actual_ack_without_quotes_times_out_only_replacement_and_schedules_retry(){
         let fixture=Fixture::start(0,0);fixture.withhold.store(true,Ordering::Release);let rotation=RotationPolicy{timeout_ms:80,retry_ms:180,..RotationPolicy::default()};let mut runtime=Runtime::start_with_policy(fixture.settings("single"),LifecyclePolicy{rotation,..LifecyclePolicy::default()}).unwrap();let mut selector=selector("single");let old=runtime.workers.iter().find(|(_,w)|!w.spot).unwrap().0.clone();
