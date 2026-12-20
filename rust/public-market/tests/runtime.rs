@@ -738,3 +738,99 @@ fn quiet_shadow_and_spot_recover_independently_while_primary_answers() {
     }
     runtime.shutdown().unwrap();
 }
+
+#[test]
+fn configured_single_recovers_the_primary_without_starting_a_shadow() {
+    use ptk_public_market::runtime::{PerpetualRetry, SpotProbe};
+    use retry_peers::{accept, listen};
+    let (primary, perpetual) = listen();
+    let (backup, other) = listen();
+    let (spot, cash_endpoint) = listen();
+    let symbols = vec!["BTCUSDT".to_owned(), "ETHUSDT".to_owned()];
+    let settings = Settings {
+        mode: "single".into(),
+        session: "single-recovery".into(),
+        perpetual,
+        spot: cash_endpoint,
+        perpetual_symbols: symbols.clone(),
+        spot_symbols: symbols,
+        fixture_backup_endpoint: Some(other),
+        fixture_wall_ms: None,
+    };
+    let mut runtime = Runtime::start_configured_with_binance_recovery(
+        settings,
+        Default::default(),
+        SpotProbe::ReceiveStages,
+    )
+    .unwrap();
+    let mut old = accept(&primary, 4);
+    let mut cash = accept(&spot, 4);
+    let control = runtime.control();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while runtime.accounting()["acknowledged"] != 2 {
+        runtime.recv(Duration::from_millis(25)).unwrap();
+        assert!(Instant::now() < deadline);
+    }
+    assert!(control.primary_probe_counts().is_some());
+    assert!(control.spot_probe_counts().is_some());
+    assert!(control.shadow_probe_counts().is_none());
+    assert_eq!(control.physical.lock().unwrap().len(), 2);
+    // Suppress only the old primary's Pong. Spot must keep its original token.
+    let before = control.physical.lock().unwrap().clone();
+    old.get_mut()
+        .set_read_timeout(Some(Duration::from_secs(16)))
+        .unwrap();
+    assert!(matches!(old.read().unwrap(), Message::Ping(data) if data.is_empty()));
+    cash.get_mut()
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    assert!(matches!(cash.read().unwrap(), Message::Ping(data) if data.is_empty()));
+    cash.flush().unwrap();
+    let _next = accept(&primary, 8);
+    let mut events = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while events.len() < 2 || control.spot_probe_counts().unwrap().resumed == 0 {
+        for row in runtime.recv(Duration::from_millis(25)).unwrap() {
+            assert_eq!(row["type"], "feed");
+            let route = &row["action"];
+            assert_eq!(route["slot"], 0);
+            events.push((
+                route["connected"].as_bool().unwrap(),
+                route["generation"].as_u64().unwrap(),
+            ));
+        }
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(events, [(false, 1), (true, 2)]);
+    let after = control.physical.lock().unwrap().clone();
+    assert_eq!(after.len(), 2);
+    for (id, route) in &after {
+        assert_eq!(route["connected"], true);
+        if route["spot"] == true {
+            assert_eq!(route, &before[id]);
+        } else {
+            assert_eq!(route["generation"], 2);
+            assert_ne!(route["token"], before[id]["token"]);
+        }
+    }
+    let c = control.primary_probe_counts().unwrap();
+    assert_eq!((c.sent, c.resumed, c.timeouts, c.send_errors), (1, 0, 1, 0));
+    assert_eq!(
+        control.perpetual_retry_counts(PerpetualRetry::Probe),
+        Some([1, 0])
+    );
+    assert_eq!(
+        backup.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(runtime.accounting()["wire_raw_received"], 0);
+    assert_eq!(runtime.accounting()["supplied"], 0);
+    assert!(runtime.accounting()["first_failure"].is_null());
+    runtime.request_handoff_shutdown().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !runtime.handoff_shutdown_ready().unwrap() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runtime.shutdown().unwrap();
+}

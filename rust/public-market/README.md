@@ -40,8 +40,11 @@ backend and is not intended for crates.io publication (`publish = false`).
 Recovery and rotation exist. Workers reconnect with a new generation, explicit
 subscription ACK qualification, bounded pre-ACK buffering, exponential backoff
 (1-second base, 30-second cap, 60-second stable reset, up to 250 ms jitter), and
-interruptible retry waits. Automatic perpetual rotation in non-single modes
-starts at 22 hours with a 1-hour backup stagger. Promotion requires current
+interruptible retry waits. Automatic perpetual rotation starts at 22 hours
+for dual sessions and for single sessions started with
+`Runtime::start_configured_with_binance_recovery`. Dual sessions stagger
+backup rotation by one hour. Other single sessions rotate only on request.
+Promotion requires current
 physical ACK truth and caller qualification. Replacement timeout is 30 seconds,
 with retry after 60 seconds. Target changes retire old truth before reconnect.
 Shutdown, retirement, joins, and incomplete-owner accounting are implemented;
@@ -214,14 +217,19 @@ probe timeout or send failure, and Worker covers other worker retries.
 Normal rotation, shutdown and spot traffic do not increment these counts.
 Counts describe the failed operation. They do not identify the root cause.
 
-Use `Runtime::start_configured_with_binance_recovery` to include the
-multi-symbol Binance spot and shadow routes. This adds independent checks
-after 15 and 20 seconds of idle reads, respectively, with the same five
-second reply window. The thresholds stagger checks for simultaneous stalls.
-Each route reconnects independently. The shadow remains observational.
-`Control::shadow_probe_counts` and `Control::spot_probe_counts` report
-their own counters only when this mode is enabled. Other venues and
-single-symbol workers do not send idle probes.
+Use `Runtime::start_configured_with_binance_recovery` to probe each
+multi-symbol Binance route in a configured single or shadow session.
+The primary starts probing after 10 seconds of idle reads, spot after
+15 seconds and the optional shadow after 20 seconds. Each route has
+five seconds to reply and reconnects independently. Other venues,
+redundant sessions and single-symbol workers do not send idle probes.
+
+In single mode only slot zero is subscribed. Its scheduled replacement
+must receive the full subscription ACK and qualifying quotes before the
+old connection retires. The replacement uses slot zero throughout.
+`Control::shadow_probe_counts` returns `None` in this mode. The second
+entry of the fixed-width retry array stays zero. In shadow mode the
+additional route remains observational.
 
 The configured multi-symbol recovery sessions also use an 8 KiB read
 buffer per Binance perpetual WSS socket. Only established TLS reads can
