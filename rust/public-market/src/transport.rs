@@ -134,10 +134,10 @@ impl PublicSocket {
     pub(crate) fn connect_perpetual(address: SocketAddr, uri: &str) -> Result<Self> {
         Self::connect_with(address,uri,None,true)
     }
-    pub(crate) fn connect_timed(address: SocketAddr, uri: &str, budget: std::time::Duration) -> Result<Self> {
+    pub(crate) fn connect_timed(address: SocketAddr, uri: &str, budget: std::time::Duration, buffered_tls: bool) -> Result<Self> {
         Self::validate_endpoint(address, uri)?;
         let request = uri.into_client_request().map_err(|error| error.to_string())?;
-        let wire = Wire::connect_timed(address, request, None, budget)?;
+        let wire = Wire::connect_timed(address, request, None, budget, buffered_tls)?;
         Ok(Self { wire, pending: None, messages: 0, bytes: 0 })
     }
     /// Offline TLS fixtures can trust their ephemeral CA only on loopback.

@@ -1,4 +1,4 @@
-//! Opt-in, per-runtime Binance spot route. Only the worker subscribes.
+//! Approved Binance public routes. Only the owning worker subscribes.
 use super::Endpoint;
 use crate::{transport::PublicSocket, Result};
 use std::{
@@ -9,6 +9,7 @@ use std::{
 };
 
 const HOST: &str = "stream.binance.com";
+const PERPETUAL: &str = "fstream.binance.com";
 const MAX_PARALLEL: usize = 4;
 const DIAL: Duration = Duration::from_millis(1200);
 const DNS: Duration = Duration::from_millis(750);
@@ -44,37 +45,56 @@ struct State {
     last: Option<SocketAddr>,
 }
 
-pub(super) struct Route(Mutex<State>);
+pub(super) struct Route {
+    state: Mutex<State>,
+    host: &'static str,
+}
 
 impl Route {
     pub fn new(endpoint: &Endpoint) -> Option<Self> {
+        Self::for_host(endpoint, HOST)
+    }
+
+    pub fn perpetual(endpoint: &Endpoint) -> Option<Self> {
+        Self::for_host(endpoint, PERPETUAL)
+    }
+
+    fn for_host(endpoint: &Endpoint, host: &'static str) -> Option<Self> {
         let port = endpoint.address.port();
         if !routable(endpoint.address.ip())
-            || !matches!(port, 443 | 9443)
-            || !(endpoint.uri == format!("wss://{HOST}:{port}/ws")
-                || (port == 443 && endpoint.uri == format!("wss://{HOST}/ws")))
+            || !(port == 443 || (host == HOST && port == 9443))
+            || !(endpoint.uri == format!("wss://{host}:{port}/ws")
+                || (port == 443 && endpoint.uri == format!("wss://{host}/ws")))
         {
             return None;
         }
-        Some(Self(Mutex::new(State {
-            preferred: endpoint.address,
-            misses: 0,
-            last: None,
-        })))
+        Some(Self {
+            state: Mutex::new(State {
+                preferred: endpoint.address,
+                misses: 0,
+                last: None,
+            }),
+            host,
+        })
     }
 
     pub fn acknowledged(&self, address: SocketAddr) -> Result<()> {
-        let mut state = self.0.lock().map_err(|_| "spot route unavailable")?;
+        let mut state = self.state.lock().map_err(|_| "Binance route unavailable")?;
         state.preferred = address;
         state.misses = 0;
         state.last = None;
         Ok(())
     }
 
-    pub fn connect(&self, endpoint: &Endpoint) -> Result<(SocketAddr, PublicSocket)> {
-        self.choose(resolve, |address| {
-            PublicSocket::connect_timed(address, &endpoint.uri, DIAL)
-        })
+    pub fn connect(
+        &self,
+        endpoint: &Endpoint,
+        buffer_tls: bool,
+    ) -> Result<(SocketAddr, PublicSocket)> {
+        self.choose(
+            |port| resolve(self.host, port),
+            |address| PublicSocket::connect_timed(address, &endpoint.uri, DIAL, buffer_tls),
+        )
     }
 
     fn choose<T: Send>(
@@ -82,18 +102,21 @@ impl Route {
         lookup: impl FnOnce(u16) -> Vec<SocketAddr>,
         dial: impl Fn(SocketAddr) -> Result<T> + Sync,
     ) -> Result<(SocketAddr, T)> {
-        // One physical worker per spot route. The cache survives pool handoff.
-        let mut state = self.0.lock().map_err(|_| "spot route unavailable")?;
+        // Spot state survives handoff. Each perpetual worker owns its own state.
+        let mut state = self.state.lock().map_err(|_| "Binance route unavailable")?;
         let preferred = state.preferred;
         let port = preferred.port();
         state.misses = state.misses.saturating_add(1);
-        if state.misses <= 2 {
+        // Keep the first failed perpetual dial and its recovery inside the
+        // same configuration budget, leaving time for a real subscription ACK.
+        let attempts = if self.host == PERPETUAL { 1 } else { 2 };
+        if state.misses <= attempts {
             match dial(preferred) {
                 Ok(socket) => {
                     state.last = Some(preferred);
                     return Ok((preferred, socket));
                 }
-                Err(error) if state.misses == 1 => return Err(error),
+                Err(error) if state.misses < attempts => return Err(error),
                 Err(_) => {}
             }
         }
@@ -111,7 +134,7 @@ impl Route {
             }
         }
         if !peers.is_empty() {
-            let offset = (state.misses - 2).wrapping_mul(MAX_PARALLEL) % peers.len();
+            let offset = (state.misses - attempts).wrapping_mul(MAX_PARALLEL) % peers.len();
             peers.rotate_left(offset);
             // Demote a fast handshake that never completed subscription.
             peers.sort_by_key(|addr| Some(*addr) == state.last);
@@ -121,7 +144,7 @@ impl Route {
             peers.truncate(MAX_PARALLEL);
         }
         // Keep trying the previously trusted address even during DNS outages.
-        if state.misses > 2 && (peers.is_empty() || state.misses % 2 == 0) {
+        if state.misses > attempts && (peers.is_empty() || (state.misses - attempts) % 2 == 0) {
             peers.truncate(MAX_PARALLEL - 1);
             peers.push(preferred);
         }
@@ -131,16 +154,22 @@ impl Route {
     }
 }
 
-fn resolve(port: u16) -> Vec<SocketAddr> {
-    // libc resolution has no deadline. Allow at most one outstanding call,
-    // including across runtime restarts. Late results have no route access.
-    static BUSY: Mutex<()> = Mutex::new(());
+fn resolve(host: &'static str, port: u16) -> Vec<SocketAddr> {
+    // One outstanding libc call per approved host, even after timeout.
+    // A stuck spot lookup must not block perpetual recovery.
+    static SPOT_BUSY: Mutex<()> = Mutex::new(());
+    static PERP_BUSY: Mutex<()> = Mutex::new(());
+    let busy = if host == PERPETUAL {
+        &PERP_BUSY
+    } else {
+        &SPOT_BUSY
+    };
     let (tx, rx) = mpsc::sync_channel(1);
     if thread::Builder::new()
-        .name("spot-dns".into())
+        .name("binance-dns".into())
         .spawn(move || {
-            let Ok(_guard) = BUSY.try_lock() else { return };
-            let peers = (HOST, port)
+            let Ok(_guard) = busy.try_lock() else { return };
+            let peers = (host, port)
                 .to_socket_addrs()
                 .map(|rows| rows.take(64).collect())
                 .unwrap_or_default();
@@ -161,15 +190,14 @@ fn race<T: Send>(
         let mut handles = Vec::new();
         let dial = &dial;
         for &address in peers {
-            if let Ok(handle) =
-                thread::Builder::new()
-                    .name("spot-wss".into())
-                    .spawn_scoped(scope, move || {
-                        let start = Instant::now();
-                        dial(address)
-                            .ok()
-                            .map(|socket| (start.elapsed(), address, socket))
-                    })
+            if let Ok(handle) = thread::Builder::new()
+                .name("binance-wss".into())
+                .spawn_scoped(scope, move || {
+                    let start = Instant::now();
+                    dial(address)
+                        .ok()
+                        .map(|socket| (start.elapsed(), address, socket))
+                })
             {
                 handles.push(handle);
             }
@@ -180,7 +208,7 @@ fn race<T: Send>(
             .filter_map(|handle| handle.join().ok().flatten())
             .min_by_key(|row| row.0)
             .map(|(_, addr, socket)| (addr, socket))
-            .ok_or_else(|| "no verified spot endpoint".into())
+            .ok_or_else(|| "no verified Binance endpoint".into())
     })
 }
 
@@ -203,6 +231,81 @@ mod tests {
     }
     fn fail(_: SocketAddr) -> Result<()> {
         Err("failed".into())
+    }
+
+    #[test]
+    fn configured_perpetual_worker_recovers_dead_pin_before_activation() {
+        let mut runtime = super::super::handoff_tests::empty_runtime();
+        let mut ep = Endpoint {
+            address: peer(1),
+            uri: "wss://fstream.binance.com/ws".into(),
+        };
+        assert!(runtime.worker_route(&ep, false, None).is_none());
+        runtime.lifecycle.perpetual_recovery = true;
+        runtime.lifecycle.probe_secondary = true;
+        let route = runtime
+            .worker_route(&ep, false, None)
+            .expect("missing perpetual DNS recovery");
+        let peers = |port| {
+            assert_eq!(port, 443);
+            vec![peer(1), "127.0.0.1:443".parse().unwrap(), peer(2)]
+        };
+        let calls = Mutex::new(Vec::new());
+        let (live, _) = route
+            .choose(peers, |addr| {
+                calls.lock().unwrap().push(addr);
+                if addr == peer(2) {
+                    Ok(())
+                } else {
+                    fail(addr)
+                }
+            })
+            .unwrap();
+        assert_eq!(calls.into_inner().unwrap(), vec![peer(1), peer(2)]);
+        assert_eq!(route.state.lock().unwrap().preferred, peer(1));
+        route.acknowledged(live).unwrap();
+        assert_eq!(route.choose(no_dns, |_| Ok(())).unwrap().0, peer(2));
+        let replacement = runtime.worker_route(&ep, false, None).unwrap();
+        assert_eq!(replacement.choose(no_dns, |_| Ok(())).unwrap().0, peer(1));
+        assert!(runtime.worker_route(&ep, true, None).is_none());
+        assert!(runtime
+            .worker_route(&ep, true, Some(super::super::SpotVenue::Okx))
+            .is_none());
+        ep.uri = "wss://stream.binance.com/ws".into();
+        assert!(runtime.worker_route(&ep, false, None).is_none());
+        ep.uri = "wss://fstream.binance.com:9443/ws".into();
+        ep.address.set_port(9443);
+        assert!(runtime.worker_route(&ep, false, None).is_none());
+    }
+
+    #[test]
+    fn perpetual_dns_failure_preserves_backoff_and_does_not_trust_unacknowledged_peers() {
+        let ep = Endpoint {
+            address: peer(1),
+            uri: "wss://fstream.binance.com:443/ws".into(),
+        };
+        let r = Route::perpetual(&ep).unwrap();
+        assert_eq!(r.host, "fstream.binance.com");
+        assert!(r.choose(|_| vec![], fail).is_err());
+        let peers = |_| vec![peer(2), peer(3)];
+        let (unconfirmed, _) = r
+            .choose(peers, |a| if a == peer(2) { Ok(()) } else { fail(a) })
+            .unwrap();
+        assert_eq!(unconfirmed, peer(2));
+        assert_eq!(r.state.lock().unwrap().preferred, peer(1));
+        let (next, _) = r
+            .choose(peers, |a| {
+                assert_ne!(a, unconfirmed);
+                if a == peer(3) {
+                    Ok(())
+                } else {
+                    fail(a)
+                }
+            })
+            .unwrap();
+        assert_eq!(next, peer(3));
+        assert!(r.choose(|_| vec![], fail).is_err());
+        assert_eq!(r.choose(|_| vec![], |_| Ok(())).unwrap().0, peer(1));
     }
 
     #[test]
@@ -253,7 +356,7 @@ mod tests {
         let mut seen = seen.into_inner().unwrap();
         seen.sort();
         assert_eq!(seen, vec![peer(1), peer(2), peer(3), peer(4)]);
-        assert_eq!(r.0.lock().unwrap().preferred, peer(1));
+        assert_eq!(r.state.lock().unwrap().preferred, peer(1));
         let next = r
             .choose(peers, |a| if a == peer(3) { Ok(()) } else { fail(a) })
             .unwrap()

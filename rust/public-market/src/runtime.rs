@@ -1255,6 +1255,19 @@ impl Runtime {
     fn spawn(&mut self,slot:u8,spot:bool,replacement:bool)->Result<()> {
         self.spawn_worker(slot, spot, replacement, None)
     }
+    fn worker_route(&self, endpoint: &Endpoint, spot: bool, venue: Option<SpotVenue>) -> Option<Arc<spot_dns::Route>> {
+        if venue.is_some() {
+            return None;
+        }
+        if spot {
+            return self.spot_route.clone();
+        }
+        // Never serialize a warming replacement behind the incumbent's dial.
+        if self.lifecycle.perpetual_recovery && self.lifecycle.probe_secondary {
+            return spot_dns::Route::perpetual(endpoint).map(Arc::new);
+        }
+        None
+    }
     fn spawn_worker(&mut self,slot:u8,spot:bool,replacement:bool,venue:Option<SpotVenue>)->Result<()> {
         if self.workers.values().chain(self.retiring.values()).filter(|w|w.spot==spot && w.venue==venue).count()>=if spot{1}else{3}{return Err("native physical slot capacity".into())}
         self.next+=1;let route=format!("{}-{}-{}",if spot{"spot"}else{"perp"},slot,self.next);
@@ -1275,7 +1288,7 @@ impl Runtime {
         let mut initial = json!({"type":"route","route":route,"slot":slot,"spot":spot,"token":"pending","generation":1,"connected":false,"replacement":replacement,"applied":[]});
         if let Some(venue) = venue { initial["venue"] = json!(venue); }
         physical.lock().map_err(|_|"physical truth poisoned")?.insert(route.clone(), initial);
-        let spot_route = self.spot_route.clone().filter(|_| spot && venue.is_none());
+        let dns_route = self.worker_route(&endpoint, spot, venue);
         let recovery=self.lifecycle.recovery;
         let ingress=WorkerIngress{mode:self.ingress_mode,credits:self.ingress_credits.clone(),stop:worker_stop.clone()};
         let join=thread::Builder::new().name(route.clone()).spawn(move||{
@@ -1325,8 +1338,8 @@ impl Runtime {
                         recovery.opened(origin.elapsed().as_millis() as u64);
                         WorkerSocket::Venue(socket)
                     } else {
-                        let mut socket = if let Some(route) = &spot_route {
-                            let (address, socket) = route.connect(&endpoint)?;
+                        let mut socket = if let Some(route) = &dns_route {
+                            let (address, socket) = route.connect(&endpoint, buffer_tls)?;
                             dialed = Some(address);
                             socket
                         } else if buffer_tls {
@@ -1415,7 +1428,7 @@ impl Runtime {
                             Reception::Idle=>continue,
                             Reception::Event(mut event)=>match event["type"].as_str() {
                                 Some("ack")=>{
-                                    if let (Some(route), Some(address)) = (&spot_route, dialed) {
+                                    if let (Some(route), Some(address)) = (&dns_route, dialed) {
                                         route.acknowledged(address)?;
                                     }
                                     ack=true;
