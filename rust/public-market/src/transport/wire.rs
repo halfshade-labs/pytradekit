@@ -90,7 +90,7 @@ impl Wire {
         request: tungstenite::handshake::client::Request,
         connector: Option<tungstenite::Connector>,
     ) -> Result<Self> {
-        Self::connect_timed(address, request, connector, CONNECT_TIMEOUT)
+        Self::connect_timed(address, request, connector, CONNECT_TIMEOUT, false)
     }
 
     pub(super) fn connect_timed(
@@ -98,8 +98,10 @@ impl Wire {
         request: tungstenite::handshake::client::Request,
         connector: Option<tungstenite::Connector>,
         budget: Duration,
+        buffered_tls: bool,
     ) -> Result<Self> {
-        Self::establish(address, request, connector, budget, 0)
+        let capacity = if buffered_tls { TLS_READ_CAPACITY } else { 0 };
+        Self::establish(address, request, connector, budget, capacity)
     }
 
     pub(super) fn connect_buffered_tls(
@@ -107,7 +109,7 @@ impl Wire {
         request: tungstenite::handshake::client::Request,
         connector: Option<tungstenite::Connector>,
     ) -> Result<Self> {
-        Self::establish(address, request, connector, CONNECT_TIMEOUT, TLS_READ_CAPACITY)
+        Self::connect_timed(address, request, connector, CONNECT_TIMEOUT, true)
     }
 
     fn establish(

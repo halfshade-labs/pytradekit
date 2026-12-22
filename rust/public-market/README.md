@@ -176,10 +176,19 @@ capacity improvement, complete application/consumer integration, independent
 acceptance, exact-merge CI, or deployment approval. A component test cannot
 establish that historical production overflow has been fixed.
 
-### Optional Binance spot DNS recovery
+### Optional Binance public DNS recovery
 
-Only the configured runtime constructor `start_configured_with_spot_dns`
-enables this policy. The configured public spot address is preferred until
+Configured single and shadow sessions using `start_configured_with_binance_recovery`
+can recover a failed perpetual connection on the first dial attempt. Each
+worker tries its preferred address for up to 1200 ms, then resolves only
+`fstream.binance.com` on port 443 and races up to four verified WSS handshakes.
+Each worker keeps its own preference, including during rotation. Only a
+matching subscription ACK updates it. A handshake alone cannot activate a
+plan. The original URI, certificate checks and multi-symbol TLS buffer stay
+in use. A failed lookup or handshake follows the existing retry policy.
+
+Spot DNS recovery is available via `start_configured_with_spot_dns` and the
+two feed recovery constructors. The configured public spot address is preferred until
 two consecutive attempts fail before a subscription ACK. Recovery resolves
 only `stream.binance.com`, preserves port 443 or 9443 and the approved URI,
 and races up to four public WSS handshakes. DNS wait is bounded at 750 ms,
