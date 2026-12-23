@@ -162,3 +162,31 @@ def test_legacy_balance_mapping_serializer_preserves_exact_numbers_and_scope():
     assert "scope_version" not in result["BTC"]
     with pytest.raises(ValuationError):
         serialize_balance_value({"BTC": {"volume": Decimal("NaN")}})
+
+
+def test_kucoin_reference_only_prices_verified_dust_with_strict_upper_bound(monkeypatch):
+    import pytradekit.utils.account_valuation as valuation
+
+    monkeypatch.setattr(valuation, "get_timestamp_ms", lambda: NOW)
+    batch = build_quote_snapshot("KC", {"code": "200000", "data": {"time": NOW, "ticker": [
+        {"symbol": "HEI-USDT", "last": "0.008", "buy": "0.007", "sell": "0.01"},
+        {"symbol": "BTC-USDT", "last": "1", "buy": "1", "sell": "1"},
+    ]}}, NOW)
+    assert list(batch["quotes"]) == ["HEI"]
+    context = {"now_ms": NOW, "quotes": {"KC": batch}}
+    snapshot = collect_wallets("BN", "test", {
+        "spot": lambda: {"balances": [{"asset": "HEI", "free": "0.0661", "locked": "0"}]},
+        "funding": lambda: [], "usd_m": lambda: {"multiAssetsMargin": False, "assets": []}})
+    result = value_wallets(snapshot, context)
+    assert result["status"] == "complete"
+    assert result["total_equity"] == "0.0005288"
+    assert result["rows"][0]["quote"]["kind"] == "dust_reference"
+    assert valuation.read_cash_inventory(result, ("BN", "test"), NOW)["HEI"]["price"] == Decimal("0.008")
+    snapshot["rows"][0].update(quantity="10", equity="10")
+    assert value_wallets(snapshot, context)["status"] == "partial"
+    snapshot["rows"][0].update(quantity="0.0661", equity="0.0661")
+    context["now_ms"] = NOW + 600001
+    assert value_wallets(snapshot, context)["status"] == "partial"
+    context["now_ms"] = NOW
+    context["quotes"]["BN"] = bn_quote("HEI", "0.1")
+    assert value_wallets(snapshot, context)["rows"][0]["quote"]["kind"] == "own_venue"

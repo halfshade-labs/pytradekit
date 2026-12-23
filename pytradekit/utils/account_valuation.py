@@ -23,6 +23,10 @@ SNAPSHOT_TTL_S = 86_400
 WALLETS = {ExchangeId.BN.name: ("spot", "funding", "usd_m"),
            ExchangeId.OKX.name: ("trading", "funding")}
 _ZERO = Decimal("0")
+DUST_LIMIT_USDT = Decimal("0.1")
+# These cross-venue asset identities have been verified. Extend this set
+# only when the reference market represents the same underlying asset.
+DUST_REFERENCE_ASSETS = frozenset({"MOVR", "HEI"})
 
 
 class ValuationError(ValueError):
@@ -73,6 +77,11 @@ def _quote_items(exchange, response):
         if not isinstance(response, dict) or response.get("status") != "ok":
             raise ValuationError("invalid HTX ticker response")
         items = response.get("data")
+    elif exchange == ExchangeId.KC.name:
+        if not isinstance(response, dict) or str(response.get("code")) != "200000":
+            raise ValuationError("invalid KuCoin ticker response")
+        data = response.get("data")
+        items = data.get("ticker") if isinstance(data, dict) else None
     else:
         raise ValuationError("unsupported quote venue")
     if not isinstance(items, list) or not items:
@@ -86,12 +95,13 @@ def _quote_identity(exchange, item):
     if not isinstance(symbol, str):
         raise ValuationError("invalid ticker identity")
     symbol = symbol.upper()
-    parts = symbol.split("-") if key == "instId" else [symbol]
-    if len(parts) != (2 if key == "instId" else 1):
+    pair = exchange in (ExchangeId.OKX.name, ExchangeId.KC.name)
+    parts = symbol.split("-") if pair else [symbol]
+    if len(parts) != (2 if pair else 1):
         raise ValuationError("invalid ticker identity")
     for part in parts:
         asset_code(part)
-    converter = convert_pair_to_inst_code if key == "instId" else convert_symbol_to_inst_code
+    converter = convert_pair_to_inst_code if pair else convert_symbol_to_inst_code
     code = converter(symbol, exchange_id=exchange)
     base = extract_base_from_inst_code(code)
     expected = convert_base_quote_to_inst_code(base, "USDT", exchange)
@@ -106,7 +116,11 @@ def build_quote_snapshot(exchange, response, received_ms):
     """
     received_ms = timestamp_ms(received_ms)
     quotes, invalid, seen = {}, [], set()
+    dust_pairs = {f"{asset}-USDT" for asset in DUST_REFERENCE_ASSETS}
     for item in _quote_items(exchange, response):
+        if (exchange == ExchangeId.KC.name and isinstance(item, dict)
+                and item.get("symbol") not in dust_pairs):
+            continue
         try:
             if not isinstance(item, dict):
                 raise ValuationError("invalid ticker row")
@@ -116,17 +130,26 @@ def build_quote_snapshot(exchange, response, received_ms):
             seen.add(code)
             if base is None:
                 continue
+            if exchange == ExchangeId.KC.name and base not in DUST_REFERENCE_ASSETS:
+                continue
             price_field = {ExchangeId.BN.name: "lastPrice", ExchangeId.OKX.name: "last",
-                           ExchangeId.HTX.name: "close"}[exchange]
+                           ExchangeId.HTX.name: "close", ExchangeId.KC.name: "last"}[exchange]
             price = decimal_value(item.get(price_field))
             event_ms = timestamp_ms(item.get("closeTime") if exchange == ExchangeId.BN.name
                                     else item.get("ts") if exchange == ExchangeId.OKX.name
+                                    else response["data"].get("time") if exchange == ExchangeId.KC.name
                                     else response.get("ts"))
             if price <= 0 or not -CLOCK_TOLERANCE_MS <= received_ms - event_ms <= QUOTE_VALID_MS:
                 raise ValuationError("invalid price or quote time")
             quotes[base] = {"asset": base, "exchange": exchange, "inst_code": code,
                             "price": str(price), "exchange_ms": event_ms,
                             "received_ms": received_ms}
+            if exchange == ExchangeId.KC.name:
+                bid, ask = decimal_value(item.get("buy")), decimal_value(item.get("sell"))
+                if bid <= 0 or ask < bid:
+                    raise ValuationError("invalid dust reference book")
+                quotes[base]["upper_price"] = str(max(price, ask))
+                quotes[base]["kind"] = "dust_reference"
         except ValuationError as exc:
             # Remove duplicate identities too: neither copy is authoritative.
             if isinstance(item, dict):
@@ -174,9 +197,43 @@ def select_quote(asset, exchange, context):
     return None
 
 
+def valid_dust_reference(row, quote, now_ms):
+    """A fresh reference can price only positive, unleveraged BN spot dust."""
+    if (row.get("exchange") != ExchangeId.BN.name or row.get("wallet") != "spot"
+            or row.get("asset") not in DUST_REFERENCE_ASSETS
+            or not isinstance(quote, dict) or quote.get("kind") != "dust_reference"
+            or quote.get("exchange") != ExchangeId.KC.name or quote.get("asset") != row["asset"]
+            or quote.get("inst_code") != convert_base_quote_to_inst_code(row["asset"], "USDT", ExchangeId.KC.name)):
+        return False
+    try:
+        now_ms = timestamp_ms(now_ms)
+        event, received = timestamp_ms(quote["exchange_ms"]), timestamp_ms(quote["received_ms"])
+        price, upper = decimal_value(quote["price"]), decimal_value(quote["upper_price"])
+        qty, equity = decimal_value(row["quantity"]), decimal_value(row["equity"])
+        return (all(-CLOCK_TOLERANCE_MS <= now_ms - ts <= QUOTE_VALID_MS for ts in (event, received))
+                and event <= received + CLOCK_TOLERANCE_MS and 0 < price <= upper
+                and 0 < qty == equity and decimal_value(row["liabilities"]) == 0
+                and decimal_value(row["unrealized_pnl"]) == 0 and qty * upper < DUST_LIMIT_USDT)
+    except (KeyError, ValuationError):
+        return False
+
+
+def select_wallet_quote(row, context):
+    quote = select_quote(row["asset"], row["exchange"], context)
+    if quote is not None:
+        return quote
+    batch = context["quotes"].get(ExchangeId.KC.name)
+    if (not isinstance(batch, dict) or batch.get("schema_version") != SCHEMA_VERSION
+            or batch.get("exchange") != ExchangeId.KC.name):
+        return None
+    quotes = batch.get("quotes")
+    quote = quotes.get(row["asset"]) if isinstance(quotes, dict) else None
+    return quote if valid_dust_reference(row, quote, context["now_ms"]) else None
+
+
 def load_quote_snapshots(redis):
     snapshots = {}
-    for exchange in (ExchangeId.BN.name, ExchangeId.OKX.name, ExchangeId.HTX.name):
+    for exchange in (ExchangeId.BN.name, ExchangeId.OKX.name, ExchangeId.HTX.name, ExchangeId.KC.name):
         try:
             snapshots[exchange] = redis.get_json(quote_key(exchange))
         except Exception:
@@ -294,7 +351,7 @@ def value_wallets(snapshot, quote_context):
     visible_total = _ZERO
     for original in snapshot["rows"]:
         row = dict(original)
-        quote = select_quote(row["asset"], row["exchange"], quote_context)
+        quote = select_wallet_quote(row, quote_context)
         equity = decimal_value(row["equity"])
         row.update(quote=quote, price=quote["price"] if quote else None,
                    value=str(equity * decimal_value(quote["price"])) if quote else None)
@@ -339,7 +396,7 @@ def legacy_balance_value(snapshot):
 
 def load_quote_statuses(redis, now_ms):
     statuses = {}
-    for exchange in (ExchangeId.BN.name, ExchangeId.OKX.name, ExchangeId.HTX.name):
+    for exchange in (ExchangeId.BN.name, ExchangeId.OKX.name, ExchangeId.HTX.name, ExchangeId.KC.name):
         try:
             state = dict(redis.get_json(quote_status_key(exchange)) or {})
             last_success = state.get("last_success_ms")
@@ -396,7 +453,7 @@ def read_cash_inventory(snapshot, scope, now_ms):
         seen.add(identity)
         attached = row.get("quote") or {}
         venue = attached.get("exchange", exchange)
-        quote = select_quote(row["asset"], exchange, {"now_ms": now_ms, "quotes": {
+        quote = select_wallet_quote(row, {"now_ms": now_ms, "quotes": {
             venue: {"schema_version": SCHEMA_VERSION, "exchange": venue, "quotes": {row["asset"]: attached}}}})
         if quote is None:
             raise ValuationError("missing or stale wallet quote")
