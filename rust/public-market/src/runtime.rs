@@ -3,6 +3,7 @@
 use crate::{Clock, Result, CAPACITY, MAX_SYMBOLS};
 pub mod handoff;
 mod spot_dns;
+mod spot_depth;
 pub use spot_dns::routable;
 use handoff::{Slot,Targets,Plan};
 use crate::transport::{PublicSocket, ReceiveFailure, Reception, SpotInstruments, SpotQuote, SpotReception, SpotSocket, SpotVenue, TextDecode};
@@ -42,7 +43,7 @@ impl RotationPolicy {
     fn due(self,due:u64,now:u64)->bool{now>=due}
 }
 #[derive(Clone,Copy,Default)]
-struct LifecyclePolicy {spot_dns:bool,perpetual_recovery:bool,probe_secondary:bool,recovery:RecoveryPolicy,rotation:RotationPolicy}
+struct LifecyclePolicy {spot_depth:bool,spot_dns:bool,perpetual_recovery:bool,probe_secondary:bool,recovery:RecoveryPolicy,rotation:RotationPolicy}
 fn public_jitter(spread:u64)->Result<u64>{
     if spread==0{return Ok(0)}
     // Retry-only entropy, never on the quote path. Rejection sampling preserves
@@ -1159,7 +1160,7 @@ impl Runtime {
     pub fn start_configured_with_feed_recovery(
         settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe,
     ) -> Result<Self> {
-        Self::configured_recovery(settings, native_spot, probe, false)
+        Self::configured_recovery(settings, native_spot, probe, false, false)
     }
 
     /// Configured single and shadow sessions probe each subscribed multi-symbol
@@ -1168,18 +1169,26 @@ impl Runtime {
     pub fn start_configured_with_binance_recovery(
         settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe,
     ) -> Result<Self> {
-        Self::configured_recovery(settings, native_spot, probe, true)
+        Self::configured_recovery(settings, native_spot, probe, true, false)
+    }
+
+    /// Keep the existing recovery policy, with corroborated BN spot snapshots
+    /// on the same physical connection as bookTicker. Other venues are unchanged.
+    pub fn start_configured_with_spot_depth(
+        settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe,
+    ) -> Result<Self> {
+        Self::configured_recovery(settings, native_spot, probe, true, true)
     }
 
     fn configured_recovery(
-        settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe, probe_secondary: bool,
+        settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe, probe_secondary: bool, spot_depth: bool,
     ) -> Result<Self> {
         let mode = select_ingress_mode(std::env::var_os("CEA_NATIVE_INGRESS_COOPERATE").as_deref(), true)?;
         let policy = LifecyclePolicy {
             spot_dns: true,
             perpetual_recovery: settings.mode == "shadow"
                 || (probe_secondary && settings.mode == "single"),
-            probe_secondary,
+            probe_secondary, spot_depth,
             ..LifecyclePolicy::default()
         };
         Self::start_with_subscriptions(settings, policy, true, mode, probe, native_spot)
@@ -1202,6 +1211,7 @@ impl Runtime {
         let starts_spot = !configured || !settings.spot_symbols.is_empty();
         if starts_spot {
             PublicSocket::validate_endpoint(settings.spot.address, &settings.spot.uri)?;
+            if lifecycle.spot_depth { spot_depth::combined_uri(&settings.spot)?; }
         }
         if settings.mode != "single" {
             if let Some(backup) = settings.fixture_backup_endpoint.as_ref() {
@@ -1285,10 +1295,14 @@ impl Runtime {
         let buffer_tls = self.lifecycle.perpetual_recovery && !spot && symbols.len() > 1;
         let spot_observer = self.control.spot_ingress.as_ref().filter(|_| spot && venue.is_none()).cloned();
         let spot_decode_failures = self.control.spot_decode_failures.as_ref().filter(|_| spot && venue.is_none()).cloned();
+        let depth = self.lifecycle.spot_depth && spot && venue.is_none();
+        let dns_route = self.worker_route(&endpoint, spot, venue);
+        let mut endpoint = endpoint;
+        if depth { endpoint.uri = spot_depth::combined_uri(&endpoint)?; }
         let mut initial = json!({"type":"route","route":route,"slot":slot,"spot":spot,"token":"pending","generation":1,"connected":false,"replacement":replacement,"applied":[]});
         if let Some(venue) = venue { initial["venue"] = json!(venue); }
         physical.lock().map_err(|_|"physical truth poisoned")?.insert(route.clone(), initial);
-        let dns_route = self.worker_route(&endpoint, spot, venue);
+
         let recovery=self.lifecycle.recovery;
         let ingress=WorkerIngress{mode:self.ingress_mode,credits:self.ingress_credits.clone(),stop:worker_stop.clone()};
         let join=thread::Builder::new().name(route.clone()).spawn(move||{
@@ -1333,6 +1347,7 @@ impl Runtime {
                 let mut unqualified=0usize;
                 let mut retry = PerpetualRetry::Connect;
                 let attempt=(||->Result<()> {
+                    let mut books = depth.then(|| spot_depth::Books::new(&symbols));
                     let mut socket = if let (Some(venue), Some(subscription)) = (venue, &subscription) {
                         let socket = SpotSocket::connect(venue, endpoint.address, &endpoint.uri, &subscription.instruments)?;
                         recovery.opened(origin.elapsed().as_millis() as u64);
@@ -1349,7 +1364,7 @@ impl Runtime {
                         };
                         recovery.opened(origin.elapsed().as_millis() as u64);
                         retry = PerpetualRetry::Subscribe;
-                        socket.subscribe(generation, &symbols)?;
+                        socket.subscribe_binance(generation, &symbols, depth)?;
                         WorkerSocket::Binance(socket)
                     };
                     let mut silence = IdleProbe::default();
@@ -1366,6 +1381,7 @@ impl Runtime {
                     while !worker_stop.load(Ordering::Acquire) {
                         if !ack&&Instant::now()>ack_deadline{return Err("subscription ACK deadline".into())}
                         let mut text_received_ns = None;
+                        let mut spot_clock = None;
                         let received_frame = match &mut socket {
                             WorkerSocket::Venue(socket) => {
                                 let mut captured = None;
@@ -1402,10 +1418,15 @@ impl Runtime {
                                     }
                                 }
                             }
-                            WorkerSocket::Binance(socket) => if let Some(failures) = &spot_decode_failures {
+                            WorkerSocket::Binance(socket) => if depth || spot_decode_failures.is_some() {
                                 socket.receive_timeout_observed(|phase| match phase {
-                                    TextDecode::Received => text_received_ns = u64::try_from(origin.elapsed().as_nanos()).ok(),
-                                    TextDecode::Failed => { failures.fetch_add(1, Ordering::Relaxed); }
+                                    TextDecode::Received => {
+                                        text_received_ns = u64::try_from(origin.elapsed().as_nanos()).ok();
+                                        if depth { spot_clock = Some(capture_clock(origin, &fixture_wall)); }
+                                    }
+                                    TextDecode::Failed => if let Some(failures) = &spot_decode_failures {
+                                        failures.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 })
                             } else if diagnostics.is_some() && ack {
                                 socket.receive_timeout_classified(|_| {}).map_err(|(kind, error)| {
@@ -1461,8 +1482,13 @@ impl Runtime {
                                     }
                                 },
                                 Some("raw")=>{
+                                    let payload = extract_worker_payload(&mut event);
+                                    let clock = spot_clock.unwrap_or_else(|| capture_clock(origin, &fixture_wall));
+                                    let payload = if let Some(source) = books.as_mut() {
+                                        let Some(quote) = source.accept(payload, clock.wall_ms)? else { continue };
+                                        quote
+                                    } else { payload };
                                     received.fetch_add(1,Ordering::Relaxed);
-                                    let payload=extract_worker_payload(&mut event);let clock=capture_clock(origin,&fixture_wall);
                                     #[cfg(test)]
                                     if let Some(credits)=&ingress.credits{credits.observe_capture(&payload,clock);}
                                     let point = spot_ingress.as_ref().and_then(|probe| probe.slot(&payload));

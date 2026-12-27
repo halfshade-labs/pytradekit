@@ -174,11 +174,17 @@ impl PublicSocket {
         Ok(Self { wire, pending: None, messages: 0, bytes: 0 })
     }
     pub fn subscribe(&mut self,request: u64,symbols: &[String]) -> Result<()> {
+        self.subscribe_binance(request, symbols, false)
+    }
+    pub(crate) fn subscribe_binance(&mut self, request: u64, symbols: &[String], depth: bool) -> Result<()> {
         self.wire.send(|| {
             if self.pending.is_some() || symbols.len()>crate::MAX_SYMBOLS || symbols.iter().any(|s|!super::symbol_valid(s)) {
                 return Err("invalid subscription or ACK outstanding".into());
             }
-            let params: Vec<_> = symbols.iter().map(|s| format!("{}@bookTicker", s.to_ascii_lowercase())).collect();
+            let mut params: Vec<_> = symbols.iter().map(|s| format!("{}@bookTicker", s.to_ascii_lowercase())).collect();
+            if depth {
+                params.extend(symbols.iter().map(|s| format!("{}@depth5@100ms", s.to_ascii_lowercase())));
+            }
             Ok(Message::Text(json!({"method":"SUBSCRIBE","params":params,"id":request}).to_string().into()))
         })?;
         self.pending=Some(request);Ok(())

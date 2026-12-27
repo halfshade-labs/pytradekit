@@ -266,3 +266,21 @@ keep the immutable quote with those captured fields. Poll still checks each
 transition against current route ownership, membership and freshness before
 returning an independent frame. Diagnostics reconstruct the same stamped
 values even after a route changes or a caller modifies its returned frame.
+
+### Corroborated Binance spot snapshots
+
+`Runtime::start_configured_with_spot_depth` retains the Binance recovery
+policy and opts into combined `bookTicker` and `depth5@100ms` on the same
+spot worker. It keeps the approved address, TLS authority and DNS policy.
+Each connection starts empty. A depth update can supply a raw quote only
+when its update ID advances and both best prices and sizes match a book
+from this connection and symbol. A mismatch invalidates that anchor until
+a current book arrives. Duplicates, regressions and unanchored depth do
+not refresh availability. Invalid envelopes fail the connection.
+
+Each accepted quote uses the actual text receipt clock captured before
+JSON decoding. The optional `_ptk_depth5_book_ms` field identifies the
+matching primary book's earlier receipt for diagnostics only. Spot
+snapshots carry no exchange clock. They never replace exchange time on a
+timestamped book. Ingress and delivery counts include admitted snapshots,
+not every physical depth message. Existing constructors subscribe as before.
