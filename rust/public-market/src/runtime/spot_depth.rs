@@ -22,6 +22,8 @@ pub(super) fn combined_uri(endpoint: &super::Endpoint) -> Result<String> {
 #[derive(Default)]
 struct Symbol {
     book: Option<(Value, i64)>,
+    unmatched: Option<([Value; 4], i64)>,
+    last_primary: i64,
     last_depth: i64,
     last_emitted: i64,
 }
@@ -61,6 +63,15 @@ fn levels(rows: &Value, bids: bool) -> Result<&[Value]> {
     Ok(levels[0].as_array().unwrap())
 }
 
+fn matches_top(book: &Value, top: [&Value; 4]) -> Result<bool> {
+    for (field, value) in ["b", "B", "a", "A"].into_iter().zip(top) {
+        if !number(&book[field])?.compare(&number(value)?).is_eq() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl Books {
     pub(super) fn new(symbols: &[String]) -> Self {
         let mut streams = BTreeMap::new();
@@ -93,9 +104,26 @@ impl Books {
             if b.symbol != name || b.sequence <= 0 || data.get("_ptk_depth5_book_ms").is_some() {
                 return Err(BAD.into());
             }
-            if b.sequence < row.last_depth || b.sequence <= row.last_emitted {
+            if b.sequence <= row.last_emitted || b.sequence <= row.last_primary {
                 return Ok(None);
             }
+            row.last_primary = b.sequence;
+            if b.sequence < row.last_depth {
+                // A reordered primary may corroborate the latest unconsumed
+                // snapshot. Neither frame can be emitted, even on a match.
+                // A newer conflicting primary cancels that corroboration.
+                row.book = None;
+                if let Some((top, at)) = &row.unmatched {
+                    if b.provenance == "bn_spot_local_receive"
+                        && (0..=1_000).contains(&(received - at))
+                        && matches_top(&data, top.each_ref())?
+                    {
+                        row.book = Some((data, received));
+                    }
+                }
+                return Ok(None);
+            }
+            row.unmatched = None;
             row.last_emitted = b.sequence;
             // A book with venue time must never gain receive-time eligibility
             // through a secondary stream lacking comparable venue time.
@@ -118,26 +146,20 @@ impl Books {
             return Ok(None);
         }
         row.last_depth = id;
+        row.unmatched = None;
         if id <= row.last_emitted {
             return Ok(None);
         }
-        let Some((book, at)) = &row.book else {
-            return Ok(None);
-        };
-        if received < *at {
-            return Ok(None);
-        }
-        for (field, value) in [
-            ("b", &bid[0]),
-            ("B", &bid[1]),
-            ("a", &ask[0]),
-            ("A", &ask[1]),
-        ] {
-            if !number(&book[field])?.compare(&number(value)?).is_eq() {
+        let top = [&bid[0], &bid[1], &ask[0], &ask[1]];
+        let at = match &row.book {
+            Some((_, at)) if received < *at => return Ok(None),
+            Some((book, at)) if matches_top(book, top)? => *at,
+            _ => {
                 row.book = None;
+                row.unmatched = Some((top.map(Value::clone), received));
                 return Ok(None);
             }
-        }
+        };
         // Emit the new physical snapshot's own strings and sequence. No
         // exchange timestamp is synthesized. Keep the original BBO clock
         // solely for measuring incremental availability in the owner.
@@ -163,6 +185,84 @@ mod tests {
     }
     fn fresh() -> Books {
         Books::new(&["AAAUSDT".into(), "BBBUSDT".into()])
+    }
+
+    #[test]
+    fn reordered_book_never_emits_until_a_new_matching_depth() {
+        let mut source = fresh();
+        let mut previous = book(10);
+        previous["data"]["B"] = json!("4");
+        assert!(source.accept(previous, T).unwrap().is_some());
+        assert!(source.accept(depth(14), T + 900).unwrap().is_none());
+        assert!(source.accept(book(12), T + 903).unwrap().is_none());
+        assert!(source.accept(depth(14), T + 1100).unwrap().is_none());
+        assert!(source.accept(book(12), T + 1200).unwrap().is_none());
+        let quote = source.accept(depth(17), T + 1250).unwrap().unwrap();
+        assert_eq!(quote["u"], 17);
+        assert_eq!(quote["_ptk_depth5_book_ms"], T + 903);
+        let tick = crate::parse_bookticker(&quote, T + 1250, false).unwrap();
+        assert_eq!((tick.source_ms, tick.receive_ms), (T + 1250, T + 1250));
+        assert!(source.accept(depth(17), T + 2251).unwrap().is_none());
+    }
+
+    #[test]
+    fn reordering_is_bounded_by_time_source_sequence_and_generation() {
+        for (delta, expected) in [(-1, false), (0, true), (1000, true), (1001, false)] {
+            let mut source = fresh();
+            assert!(source.accept(depth(20), T).unwrap().is_none());
+            assert!(source.accept(book(18), T + delta).unwrap().is_none());
+            assert_eq!(
+                source.accept(depth(21), T + 1002).unwrap().is_some(),
+                expected
+            );
+        }
+        for field in ["E", "T"] {
+            let mut source = fresh();
+            source.accept(depth(20), T).unwrap();
+            let mut timed = book(19);
+            timed["data"][field] = json!(T - 9000);
+            assert!(source.accept(timed, T + 1).unwrap().is_none());
+            assert!(source.accept(depth(21), T + 2).unwrap().is_none());
+        }
+        let mut source = fresh();
+        source.accept(book(10), T).unwrap();
+        let mut changed = depth(14);
+        changed["data"]["asks"][0][1] = json!("7");
+        source.accept(changed, T + 10).unwrap();
+        source.accept(depth(18), T + 20).unwrap();
+        for id in [10, 9] {
+            assert!(source.accept(book(id), T + 21).unwrap().is_none());
+        }
+        assert!(source.accept(depth(19), T + 22).unwrap().is_none());
+        assert!(source.accept(book(17), T + 23).unwrap().is_none());
+        let mut other = depth(22);
+        other["stream"] = json!("bbbusdt@depth5@100ms");
+        assert!(source.accept(other, T + 24).unwrap().is_none());
+        assert!(fresh().accept(depth(22), T + 24).unwrap().is_none());
+    }
+
+    #[test]
+    fn newer_conflicting_books_or_depth_cancel_reordered_evidence() {
+        for field in ["b", "B", "a", "A"] {
+            let mut source = fresh();
+            source.accept(depth(20), T).unwrap();
+            source.accept(book(16), T + 1).unwrap();
+            let mut changed = book(18);
+            changed["data"][field] = json!("10.5");
+            assert!(source.accept(changed, T + 2).unwrap().is_none());
+            for id in [16, 17, 18] {
+                assert!(source.accept(book(id), T + 3).unwrap().is_none());
+            }
+            assert!(source.accept(depth(21), T + 4).unwrap().is_none());
+        }
+        let mut source = fresh();
+        source.accept(depth(20), T).unwrap();
+        source.accept(book(19), T + 1).unwrap();
+        let mut changed = depth(21);
+        changed["data"]["asks"][0][1] = json!("7");
+        assert!(source.accept(changed, T + 2).unwrap().is_none());
+        assert!(source.accept(depth(22), T + 3).unwrap().is_none());
+        assert!(source.accept(book(23), T + 4).unwrap().is_some());
     }
 
     #[test]
