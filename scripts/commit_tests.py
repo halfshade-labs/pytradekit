@@ -110,7 +110,7 @@ def ensure_image(config, snapshot, temporary):
         'COPY . .',
     ]
     if config['project'] == 'cea':
-        lines.append('RUN python -m pip uninstall -y pytradekit')
+        lines.append('RUN python -m pip uninstall -y pytradekit cctradekit')
     lines.append('RUN python -m pip install -r requirements.txt pytest-asyncio==0.23.8'
                  + (' fastapi==0.115.6' if config['project'] == 'cea' else '')
                  + ' && python -m pip check')
@@ -227,7 +227,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['install', 'run', 'prepare', 'inside'])
     parser.add_argument('--repo', default='.')
-    parser.add_argument('--project', choices=['pytradekit', 'cea'])
+    parser.add_argument('--project', choices=['cctradekit', 'pytradekit', 'cea'])
     parser.add_argument('--docker', default=shutil.which('docker') or '/usr/local/bin/docker')
     parser.add_argument('--base-image', default='cea-okx-keepalive-test:20260909')
     parser.add_argument('--node-image', default='node:20-bookworm-slim')

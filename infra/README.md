@@ -79,4 +79,4 @@ Business Project docker-compose.yml
 
 - MongoDB and Redis are bound to `127.0.0.1` only for security
 - Data is persisted in Docker volumes (`mongodb_data`, `redis_data`)
-- Projects install `pytradekit` via `requirements.txt` from GitHub (git+https)
+- Projects install `cctradekit` via `requirements.txt` from GitHub (git+https)

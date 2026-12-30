@@ -1,0 +1,38 @@
+name: CCTradeKit compatibility
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  installed-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m pip install .
+      - name: Check imports outside the checkout in both orders
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m pip check
+          python -I -c 'from cctradekit.utils import custom_types as a; from pytradekit.utils import custom_types as b; assert a is b'
+          python -I -c 'from pytradekit.utils import custom_types as a; from cctradekit.utils import custom_types as b; assert a is b'
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          cargo test --locked --manifest-path rust/wallet-snapshot/Cargo.toml
+          cd rust/cctradekit
+          cargo test --locked
+          cargo test --locked --no-default-features --features public-market
+          cargo test --locked --no-default-features --features wallet-snapshot
