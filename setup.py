@@ -1,10 +1,13 @@
 import setuptools
 
 setuptools.setup(
-    name="pytradekit",
-    version="0.0.1",
-    description="Basic utilities for pytradekit projects",
-    packages=setuptools.find_packages(),
+    name="cctradekit",
+    version="0.1.0+compat.9977313",
+    description="CCTradeKit crypto exchange clients, data types and infrastructure",
+    url="https://github.com/halfshade-labs/cctradekit",
+    packages=setuptools.find_packages(
+        include=("cctradekit", "cctradekit.*", "pytradekit", "pytradekit.*")
+    ),
     python_requires=">=3.8",
     install_requires=[
         "pandas",
