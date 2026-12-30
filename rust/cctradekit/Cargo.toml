@@ -1,0 +1,21 @@
+[package]
+name = "cctradekit"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+description = "Reusable crypto market data and wallet validation primitives"
+license = "MIT"
+repository = "https://github.com/halfshade-labs/cctradekit"
+publish = false
+
+[features]
+default = ["public-market", "wallet-snapshot"]
+public-market = ["dep:ptk-public-market"]
+wallet-snapshot = ["dep:ptk-wallet-snapshot"]
+
+[dependencies]
+ptk-public-market = { path = "../public-market", optional = true }
+ptk-wallet-snapshot = { path = "../wallet-snapshot", optional = true, default-features = false }
+
+[dev-dependencies]
+serde_json = "=1.0.145"

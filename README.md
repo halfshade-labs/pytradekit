@@ -1,9 +1,56 @@
-# PyTradeKit
+# CCTradeKit
 
-[![Python Version](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
-[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+CCTradeKit（Crypto Currency Trading Toolkit，原 PyTradeKit）提供加密货币交易所连接、行情数据、类型、校验和基础设施工具。业务决策和私有配置由调用方管理。
 
-PyTradeKit 是一个专业的数字货币交易工具包，为量化交易系统提供统一的多交易所接口、实时数据流、配置管理和基础设施支持。
+## Python
+
+在独立虚拟环境中从选定的 Git 版本安装。Python 包不依赖 Rust 编译器。
+
+```sh
+git clone https://github.com/halfshade-labs/cctradekit.git
+cd cctradekit
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install .
+```
+
+新代码使用 `cctradekit`，过渡期内同一安装包继续提供 `pytradekit`。旧路径仍是实现所在目录，两种导入共享模块、类型、异常和运行时状态。
+
+```python
+from cctradekit.utils.custom_types import InstCode
+from pytradekit.utils.custom_types import InstCode as LegacyInstCode
+
+assert InstCode is LegacyInstCode
+```
+
+- 已固定到历史提交的项目可以继续使用原有依赖。迁移到新版时，同时更新分发名、仓库地址、完整 Git 提交和锁文件。
+- 如果需要复用原有环境，请先卸载旧的 `pytradekit` 分发包，再安装 `cctradekit`，避免两个分发包覆盖相同的文件。
+- 读取安装元数据时使用 `importlib.metadata.distribution("cctradekit")`。导入兼容性不改变旧提交的分发名。
+- 不要把账户凭证、个人配置或真实账户数据提交到仓库。
+
+## Rust
+
+使用 Rust 1.90 或更高版本。新入口 `rust/cctradekit` 直接导出两个已有 crate 的类型。已有路径依赖 `rust/public-market` 和 `rust/wallet-snapshot` 继续受支持。
+
+```toml
+# Cargo.toml，假设两个仓库位于同一父目录
+[dependencies]
+cctradekit = { path = "../cctradekit/rust/cctradekit" }
+```
+
+```rust
+use cctradekit::{public_market::Clock, wallet_snapshot::Venue};
+```
+
+可用 `default-features = false` 并在 `features` 中单独启用 `public-market` 或 `wallet-snapshot`。不需要安装 Python。
+
+组合入口沿用行情模块的 JSON 数值范围。请用十进制字符串传递金额、价格和数量，避免 JSON 浮点转换损失精度。Cargo 会合并依赖特性，请勿在同一依赖图中额外启用 `serde_json/arbitrary_precision`。需要该特性处理原始 JSON 数字时，请在独立构建中直接使用原有的 `ptk-wallet-snapshot`。
+
+```sh
+cargo test --locked --manifest-path rust/cctradekit/Cargo.toml
+cargo test --locked --manifest-path rust/public-market/Cargo.toml
+cargo test --locked --manifest-path rust/wallet-snapshot/Cargo.toml
+```
 
 ## ✨ 主要特性
 
@@ -51,254 +98,6 @@ PyTradeKit 是一个专业的数字货币交易工具包，为量化交易系统
 - Huobi
 - Bitfinex
 
-## 📦 安装
-
-### 从源码安装
-
-```bash
-# 克隆仓库
-git clone https://github.com/halfshade-labs/pytradekit.git
-cd pytradekit
-
-# 安装依赖
-pip install -r requirements.txt
-pip install -r shared_requirements.txt
-
-# 安装包
-python setup.py install
-
-# 或使用开发模式
-pip install -e .
-```
-
-### 使用 pip 安装
-
-```bash
-pip install pytradekit
-```
-
-## 🚀 快速开始
-
-### 1. 基本配置
-
-创建配置文件 `cfg/config.ini`:
-
-```ini
-[exchange]
-api_key = your_api_key
-api_secret = example-secret
-
-[log]
-log_name = my_trading_bot
-report_webhook = https://your-webhook-url
-watch_webhook = https://your-watch-webhook-url
-```
-
-或使用环境变量 `.env`:
-
-```env
-API_KEY=your_api_key
-API_SECRET=example-secret
-```
-
-### 2. 使用 RESTful API
-
-```python
-from pytradekit.restful.binance_restful import BinanceClient
-from pytradekit.utils.log_setup import LoggerConfig, setup_logger
-
-# 初始化日志
-log_config = LoggerConfig(
-    log_name="my_bot",
-    report_webhook="https://your-webhook",
-    watch_webhook="https://your-watch-webhook"
-)
-logger = setup_logger(log_config)
-
-# 创建交易所客户端
-client = BinanceClient(
-    logger=logger,
-    key="your_api_key",
-    secret="example-secret"
-)
-
-# 获取账户信息
-account_info = client.get_account()
-
-# 下单
-order = client.create_order(
-    symbol="BTCUSDT",
-    side="BUY",
-    order_type="LIMIT",
-    quantity=0.001,
-    price=50000
-)
-
-logger.info(f"Order created: {order}")
-```
-
-### 3. 使用 WebSocket
-
-```python
-from pytradekit.ws.binance_ws import BinanceWebSocket
-from pytradekit.utils.log_setup import LoggerConfig, setup_logger
-
-# 初始化日志
-log_config = LoggerConfig(
-    log_name="ws_client",
-    report_webhook="https://your-webhook",
-    watch_webhook="https://your-watch-webhook"
-)
-logger = setup_logger(log_config)
-
-# 创建 WebSocket 连接
-ws = BinanceWebSocket(logger=logger)
-
-# 订阅订单更新
-def on_order_update(message):
-    logger.info(f"Order update: {message}")
-
-ws.subscribe_user_data_stream(
-    api_key="your_api_key",
-    callback=on_order_update
-)
-
-# 订阅市场数据
-def on_ticker(message):
-    logger.info(f"Ticker: {message}")
-
-ws.subscribe_ticker("BTCUSDT", callback=on_ticker)
-```
-
-### 4. 使用配置管理
-
-```python
-from pytradekit.utils.config_agent import ConfigAgent
-import os
-
-# 初始化配置代理
-project_root = os.path.dirname(os.path.abspath(__file__))
-config = ConfigAgent(project_root)
-
-# 获取配置值
-api_key = config.get("exchange", "api_key")
-log_level = config.get("log", "level", fallback="INFO")
-```
-
-### 5. 使用时间处理工具
-
-```python
-from pytradekit.utils.time_handler import (
-    convert_timestamp_to_utc_str,
-    get_timestamp_ms,
-    get_utc_datetime,
-)
-
-now_utc = get_utc_datetime()
-current_ms = get_timestamp_ms()
-formatted_utc = convert_timestamp_to_utc_str(current_ms)
-```
-
-时间模块以 UTC 为内部契约：Unix timestamp 使用秒或毫秒；`get_utc_datetime()`、
-`get_datetime()` 以及 timestamp 转换 helper 返回 timezone-naive UTC，方便兼容现有
-MongoDB 字段。展示 UTC+8 等本地时间时，应在业务适配层显式转换。
-
-`convert_timestamp_to_str()` 保留为兼容名称，但同样按 UTC 格式化，不再依赖运行机器的
-本地时区。只有 DataFrame 相关 helper 会在调用时加载 pandas，基础时间函数导入时不需要
-pandas。
-
-### 6. 使用数据库操作
-
-```python
-from pytradekit.utils.mongodb_operations import MongoDBOperations
-from pytradekit.utils.redis_operations import RedisOperations
-
-# MongoDB 操作
-mongo = MongoDBOperations(connection_string="mongodb://localhost:27017")
-mongo.insert_one("trades", {"symbol": "BTCUSDT", "price": 50000})
-
-# Redis 操作
-redis = RedisOperations(host="localhost", port=6379)
-redis.set("price:BTCUSDT", 50000, ttl=3600)
-price = redis.get("price:BTCUSDT")
-```
-
-## 📚 核心模块
-
-### `pytradekit.restful`
-提供各交易所的 RESTful API 客户端，支持：
-- 账户查询
-- 订单管理（下单、撤单、查询）
-- 市场数据（K线、深度、成交）
-- 资金费率查询
-- 持仓查询
-
-### `pytradekit.ws`
-WebSocket 实时数据流管理：
-- 市场数据订阅（ticker、深度、K线、成交）
-- 用户数据订阅（订单、账户、持仓）
-- 自动重连机制
-- 消息队列管理
-
-### `pytradekit.utils`
-核心工具模块：
-- **config_agent.py**: 配置管理
-- **log_setup.py**: 日志系统（支持 Slack/Lark 通知）
-- **time_handler.py**: 时间处理工具
-- **mongodb_operations.py**: MongoDB 操作封装
-- **redis_operations.py**: Redis 操作封装
-- **exceptions.py**: 自定义异常类
-- **tools.py**: 通用工具函数
-
-### `pytradekit.trading_setup`
-交易相关设置：
-- 账户管理
-- 交易对映射
-- 持仓跟踪
-- WebSocket 重启配置
-
-### `pytradekit.notifiers`
-通知系统：
-- Slack 集成
-- Lark 集成
-- 邮件通知
-
-## ⚙️ 配置说明
-
-### 配置文件结构
-
-项目支持多层配置，优先级从高到低：
-1. 命令行参数
-2. 外部配置文件（通过命令行指定）
-3. `.env` 文件
-4. 内部配置文件
-
-### 配置示例
-
-```ini
-# cfg/config.ini
-[exchange]
-api_key = your_api_key
-api_secret = example-secret
-passphrase = your_passphrase  # 部分交易所需要
-
-[database]
-mongodb_uri = mongodb://localhost:27017
-redis_host = localhost
-redis_port = 6379
-
-[log]
-log_name = trading_bot
-log_level = INFO
-report_webhook = https://hooks..com/services/...
-watch_webhook = https://hooks.slack.com/services/...
-channel = slack  # 或 lark
-
-[websocket]
-reconnect_interval = 5
-max_reconnect_attempts = 10
-```
-
 ## 🧪 测试
 
 邮件通知的发送地址通过 `SendMail(..., from_email=...)` 或环境变量
@@ -326,28 +125,7 @@ pytest -v
 GitHub Actions 在 PR 创建/更新和 push 到 `main` 时运行测试；普通分支没有 PR 时，
 push 不会触发该 workflow。
 
-本地提交使用 `scripts/commit_tests.py` 安装全量测试 hook：
-
-```bash
-python scripts/commit_tests.py install --repo . --project pytradekit
-python scripts/commit_tests.py install --repo ../cross-exchange-arbitrage --project cea
-```
-
-安装需要 Python 3.11 和运行中的 Docker。默认基础镜像为本机的
-`cea-okx-keepalive-test:20260909` 和 `node:20-bookworm-slim`，可通过
-`--base-image` / `--node-image` 指定已准备的 Python 3.11 / Node 20 镜像；
-Python 镜像须提供 pip 和 Git。首次运行及 requirements 变化后会联网构建依赖镜像。
-依赖版本和 CEA 的 PyTradeKit Git revision 均按暂存区校验。
-
-安装后，每次提交都在禁网 Docker 中对**暂存区完整快照**运行根目录 pytest；
-CEA 还运行全部 `tests/test_webui_frontend_*.js`。只缓存依赖环境，不缓存测试成功结果。
-测试失败、依赖缺失、Docker 不可用或测试过程中暂存区变化均阻止提交。
-原有 pytest 排除配置仍有效；需要真实账户或服务的测试不属于离线提交检查。
-
-hook 写入仓库公共 Git 目录，覆盖该仓库所有分支和 linked worktree，保留原有
-repository hook 和全局 `core.hooksPath`。使用 privacy guard 的机器必须保持其
-repository hook 链接启用，全量测试成功后仍执行原有隐私检查。新 clone 需要重新安装；
-更新脚本后也需重跑安装命令，刷新 Git 目录中的 runner。
+本地提交检查可通过 `python scripts/commit_tests.py install --repo . --project cctradekit` 安装，需要 Python 3.11 和 Docker。原有 `--project pytradekit` 配置仍然有效。
 
 ## 📝 代码规范
 
@@ -370,28 +148,6 @@ repository hook 链接启用，全量测试成功后仍执行原有隐私检查�
 3. 在 `pytradekit/ws/` 添加 WebSocket 支持（如需要）
 4. 添加相应的单元测试
 
-### 日志使用规范
-
-```python
-# 仅使用 debug 和 info 级别
-# info 级别会触发 Slack/Lark 通知
-logger.debug("Detailed debug information")
-logger.info("Important business information")  # 会发送通知
-```
-
-### 异常处理
-
-```python
-from pytradekit.utils.exceptions import ExchangeException, MinNotionalException
-
-try:
-    order = client.create_order(...)
-except MinNotionalException as e:
-    logger.info(f"Order too small: {e}")
-except ExchangeException as e:
-    logger.info(f"Exchange error: {e}")
-```
-
 ## 🤝 贡献指南
 
 欢迎贡献代码！请遵循以下步骤：
@@ -412,14 +168,10 @@ except ExchangeException as e:
 
 本项目采用 MIT 许可证 - 查看 [LICENSE](LICENSE) 文件了解详情。
 
-## 🔗 相关项目
-
-- [Cross-Exchange Arbitrage](https://github.com/halfshade-labs/cross-exchange-arbitrage) - 跨交易所套利系统
-
 ## 📞 联系方式
 
-- 项目主页: https://github.com/halfshade-labs/pytradekit
-- 问题反馈: https://github.com/halfshade-labs/pytradekit/issues
+- 项目主页: https://github.com/halfshade-labs/cctradekit
+- 问题反馈: https://github.com/halfshade-labs/cctradekit/issues
 
 ## 🙏 致谢
 
