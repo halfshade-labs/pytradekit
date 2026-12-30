@@ -1,4 +1,5 @@
-pip3 uninstall pytradekit;
-python setup.py clean;
-python setup.py build;
-python setup.py install;
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+python -m pip uninstall -y pytradekit cctradekit
+python -m pip install .
