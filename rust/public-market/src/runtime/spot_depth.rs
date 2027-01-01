@@ -33,7 +33,7 @@ pub(super) struct Books {
     symbols: BTreeMap<String, Symbol>,
 }
 
-fn number(value: &Value) -> Result<PlainDecimal<'_>> {
+pub(super) fn number(value: &Value) -> Result<PlainDecimal<'_>> {
     value
         .as_str()
         .filter(|v| v.len() <= 48)
@@ -42,7 +42,7 @@ fn number(value: &Value) -> Result<PlainDecimal<'_>> {
         .ok_or_else(|| INVALID.into())
 }
 
-fn levels(rows: &Value, bids: bool) -> Result<&[Value]> {
+pub(super) fn levels(rows: &Value, bids: bool) -> Result<&[Value]> {
     let levels = rows
         .as_array()
         .filter(|v| (1..=5).contains(&v.len()))
@@ -63,7 +63,7 @@ fn levels(rows: &Value, bids: bool) -> Result<&[Value]> {
     Ok(levels[0].as_array().unwrap())
 }
 
-fn matches_top(book: &Value, top: [&Value; 4]) -> Result<bool> {
+pub(super) fn matches_top(book: &Value, top: [&Value; 4]) -> Result<bool> {
     for (field, value) in ["b", "B", "a", "A"].into_iter().zip(top) {
         if !number(&book[field])?.compare(&number(value)?).is_eq() {
             return Ok(false);

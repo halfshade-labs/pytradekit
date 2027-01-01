@@ -4,6 +4,7 @@ use crate::{Clock, Result, CAPACITY, MAX_SYMBOLS};
 pub mod handoff;
 mod spot_dns;
 mod spot_depth;
+mod perpetual_depth;
 pub use spot_dns::routable;
 use handoff::{Slot,Targets,Plan};
 use crate::transport::{PublicSocket, ReceiveFailure, Reception, SpotInstruments, SpotQuote, SpotReception, SpotSocket, SpotVenue, TextDecode};
@@ -43,7 +44,7 @@ impl RotationPolicy {
     fn due(self,due:u64,now:u64)->bool{now>=due}
 }
 #[derive(Clone,Copy,Default)]
-struct LifecyclePolicy {spot_depth:bool,spot_dns:bool,perpetual_recovery:bool,probe_secondary:bool,recovery:RecoveryPolicy,rotation:RotationPolicy}
+struct LifecyclePolicy {perpetual_depth:bool,spot_depth:bool,spot_dns:bool,perpetual_recovery:bool,probe_secondary:bool,recovery:RecoveryPolicy,rotation:RotationPolicy}
 fn public_jitter(spread:u64)->Result<u64>{
     if spread==0{return Ok(0)}
     // Retry-only entropy, never on the quote path. Rejection sampling preserves
@@ -1160,7 +1161,7 @@ impl Runtime {
     pub fn start_configured_with_feed_recovery(
         settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe,
     ) -> Result<Self> {
-        Self::configured_recovery(settings, native_spot, probe, false, false)
+        Self::configured_recovery(settings, native_spot, probe, false, false, false)
     }
 
     /// Configured single and shadow sessions probe each subscribed multi-symbol
@@ -1169,7 +1170,7 @@ impl Runtime {
     pub fn start_configured_with_binance_recovery(
         settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe,
     ) -> Result<Self> {
-        Self::configured_recovery(settings, native_spot, probe, true, false)
+        Self::configured_recovery(settings, native_spot, probe, true, false, false)
     }
 
     /// Keep the existing recovery policy, with corroborated BN spot snapshots
@@ -1177,18 +1178,26 @@ impl Runtime {
     pub fn start_configured_with_spot_depth(
         settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe,
     ) -> Result<Self> {
-        Self::configured_recovery(settings, native_spot, probe, true, true)
+        Self::configured_recovery(settings, native_spot, probe, true, true, false)
+    }
+
+    /// Use corroborated five-level snapshots on both Binance public feeds.
+    /// Each connection must establish its own bookTicker anchor.
+    pub fn start_configured_with_binance_depth(
+        settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe,
+    ) -> Result<Self> {
+        Self::configured_recovery(settings, native_spot, probe, true, true, true)
     }
 
     fn configured_recovery(
-        settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe, probe_secondary: bool, spot_depth: bool,
+        settings: Settings, native_spot: SpotSubscriptions, probe: SpotProbe, probe_secondary: bool, spot_depth: bool, perpetual_depth: bool,
     ) -> Result<Self> {
         let mode = select_ingress_mode(std::env::var_os("CEA_NATIVE_INGRESS_COOPERATE").as_deref(), true)?;
         let policy = LifecyclePolicy {
             spot_dns: true,
             perpetual_recovery: settings.mode == "shadow"
                 || (probe_secondary && settings.mode == "single"),
-            probe_secondary, spot_depth,
+            probe_secondary, spot_depth, perpetual_depth,
             ..LifecyclePolicy::default()
         };
         Self::start_with_subscriptions(settings, policy, true, mode, probe, native_spot)
@@ -1208,6 +1217,7 @@ impl Runtime {
         if ingress_mode==IngressMode::V2&&!configured{return Err("native ingress v2 requires configured whole-plan runtime".into())}
         if settings.session.is_empty()||settings.session.len()>40||!settings.session.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-')||!matches!(settings.mode.as_str(),"single"|"shadow"|"redundant") {return Err("invalid native session/mode".into())}
         PublicSocket::validate_endpoint(settings.perpetual.address, &settings.perpetual.uri)?;
+        if lifecycle.perpetual_depth { perpetual_depth::combined_uri(&settings.perpetual)?; }
         let starts_spot = !configured || !settings.spot_symbols.is_empty();
         if starts_spot {
             PublicSocket::validate_endpoint(settings.spot.address, &settings.spot.uri)?;
@@ -1295,10 +1305,13 @@ impl Runtime {
         let buffer_tls = self.lifecycle.perpetual_recovery && !spot && symbols.len() > 1;
         let spot_observer = self.control.spot_ingress.as_ref().filter(|_| spot && venue.is_none()).cloned();
         let spot_decode_failures = self.control.spot_decode_failures.as_ref().filter(|_| spot && venue.is_none()).cloned();
-        let depth = self.lifecycle.spot_depth && spot && venue.is_none();
+        let depth = venue.is_none() && if spot { self.lifecycle.spot_depth } else { self.lifecycle.perpetual_depth };
         let dns_route = self.worker_route(&endpoint, spot, venue);
         let mut endpoint = endpoint;
-        if depth { endpoint.uri = spot_depth::combined_uri(&endpoint)?; }
+        if depth {
+            endpoint.uri = if spot { spot_depth::combined_uri(&endpoint)? }
+                else { perpetual_depth::combined_uri(&endpoint)? };
+        }
         let mut initial = json!({"type":"route","route":route,"slot":slot,"spot":spot,"token":"pending","generation":1,"connected":false,"replacement":replacement,"applied":[]});
         if let Some(venue) = venue { initial["venue"] = json!(venue); }
         physical.lock().map_err(|_|"physical truth poisoned")?.insert(route.clone(), initial);
@@ -1347,7 +1360,8 @@ impl Runtime {
                 let mut unqualified=0usize;
                 let mut retry = PerpetualRetry::Connect;
                 let attempt=(||->Result<()> {
-                    let mut books = depth.then(|| spot_depth::Books::new(&symbols));
+                    let mut books = (depth && spot).then(|| spot_depth::Books::new(&symbols));
+                    let mut futures = (depth && !spot).then(|| perpetual_depth::Books::new(&symbols));
                     let mut socket = if let (Some(venue), Some(subscription)) = (venue, &subscription) {
                         let socket = SpotSocket::connect(venue, endpoint.address, &endpoint.uri, &subscription.instruments)?;
                         recovery.opened(origin.elapsed().as_millis() as u64);
@@ -1485,6 +1499,9 @@ impl Runtime {
                                     let payload = extract_worker_payload(&mut event);
                                     let clock = spot_clock.unwrap_or_else(|| capture_clock(origin, &fixture_wall));
                                     let payload = if let Some(source) = books.as_mut() {
+                                        let Some(quote) = source.accept(payload, clock.wall_ms)? else { continue };
+                                        quote
+                                    } else if let Some(source) = futures.as_mut() {
                                         let Some(quote) = source.accept(payload, clock.wall_ms)? else { continue };
                                         quote
                                     } else { payload };
@@ -3642,6 +3659,9 @@ mod ingress_credit_v2_tests {
                 assert_eq!(request["id"], generation);
                 assert_eq!(request["params"], json!(["ethusdt@bookTicker"]));
                 if generation == 1 {
+                    // Keep the pre-ACK quote queued until the other worker is
+                    // connected. Otherwise await_ack can consume this frame.
+                    assert_eq!(next.recv_timeout(LIMIT).unwrap(), "prime");
                     socket.send(Message::Text(payload(0).to_string().into())).unwrap();
                 }
                 socket.send(Message::Text(json!({"id": generation, "result": null}).to_string().into())).unwrap();
@@ -3665,6 +3685,12 @@ mod ingress_credit_v2_tests {
         let mut runtime = Runtime::start_with_modes(settings, LifecyclePolicy::default(), true,
             IngressMode::V2, SpotProbe::ReceiveStages).unwrap();
         perp.ack.send(()).unwrap();
+        let end = Instant::now() + LIMIT;
+        while runtime.workers.values().any(|worker| !worker.spot && !worker.connected) {
+            assert!(Instant::now() < end);
+            runtime.recv(Duration::from_millis(20)).unwrap();
+        }
+        commands.send("prime").unwrap();
         await_ack(&mut runtime);
         perp.go.send(()).unwrap();
         perp.sent.recv_timeout(LIMIT).unwrap();

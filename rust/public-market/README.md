@@ -284,3 +284,19 @@ matching primary book's earlier receipt for diagnostics only. Spot
 snapshots carry no exchange clock. They never replace exchange time on a
 timestamped book. Ingress and delivery counts include admitted snapshots,
 not every physical depth message. Existing constructors subscribe as before.
+
+### Optional Binance USD-M depth
+
+`Runtime::start_configured_with_binance_depth` enables the existing spot
+depth mode and adds `depth5@100ms` on each USD-M bookTicker connection.
+Existing constructors keep their original subscriptions. Both configured
+Binance URLs use the approved /ws endpoints and are converted to /stream
+by the owning worker.
+
+A supplementary top requires a strictly newer update ID and exact decimal
+agreement on both prices and sizes with the same connection's bookTicker.
+Conflicts invalidate the anchor. Reconnects start without one. The event
+and transaction clocks must be non-regressing and at most one second old.
+The selector expires a snapshot using the earlier clock. Consumers receive
+the original E, T and u, a top-of-book projection marked e=depthUpdate,
+and _ptk_perp_depth5_book_ms for measuring the anchor's receive age.

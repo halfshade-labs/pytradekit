@@ -197,14 +197,24 @@ fn age_within(now: i64, stamp: i64) -> bool {
     now.checked_sub(stamp)
         .is_some_and(|age| (0..=AGE).contains(&age))
 }
+// A supplementary snapshot must stay fresh on both exchange clocks
+// even while it waits in the queue. Keep E and T unchanged on the wire.
+fn freshness_source(v: &Value) -> Option<i64> {
+    let event = source(v)?;
+    if v.get("_ptk_perp_depth5_book_ms").is_some() {
+        Some(event.min(integer(v, "T")?))
+    } else {
+        Some(event)
+    }
+}
 fn fresh(v: &Value, clock: Clock) -> bool {
     [(integer(v,"_ptk_ingress_monotonic_ms"),clock.monotonic_ms),
-     (integer(v,RECEIVE),clock.wall_ms),(source(v),clock.wall_ms)].iter()
+     (integer(v,RECEIVE),clock.wall_ms),(freshness_source(v),clock.wall_ms)].iter()
      .all(|(stamp,now)|stamp.is_some_and(|stamp| age_within(*now,stamp)))
 }
 fn coverage_expiry(v: &Value, clock: Clock) -> Option<i64> {
     let ingress = integer(v, "_ptk_ingress_monotonic_ms")?;
-    let source_age = clock.wall_ms.checked_sub(source(v)?)?;
+    let source_age = clock.wall_ms.checked_sub(freshness_source(v)?)?;
     let receive_age = clock.wall_ms.checked_sub(integer(v, RECEIVE)?)?;
     ingress
         .checked_add(AGE)?
