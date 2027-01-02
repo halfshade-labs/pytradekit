@@ -300,3 +300,17 @@ and transaction clocks must be non-regressing and at most one second old.
 The selector expires a snapshot using the earlier clock. Consumers receive
 the original E, T and u, a top-of-book projection marked e=depthUpdate,
 and _ptk_perp_depth5_book_ms for measuring the anchor's receive age.
+
+### Delayed OKX tickers
+
+A caller can opt into recovery with
+`runtime.control().enable_okx_stale_recovery(age_ms, span_ms, cooldown_ms)`.
+It is disabled by default. Only the acknowledged OKX worker with multiple
+subscriptions can reconnect for this reason. All valid rows in every
+consecutive batch must exceed the age limit, measured at local receipt.
+Evidence must include multiple instruments. An in-budget row, future
+timestamp, new connection or gap over ten seconds breaks the streak.
+The span and cooldown use monotonic time. The cooldown survives a worker
+replacement in the same runtime. Normal reconnect backoff and subscription
+confirmation still apply. `okx_stale_reconnects()` reports the number of
+recovery decisions when enabled. It does not count successful connections.

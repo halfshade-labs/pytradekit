@@ -3,6 +3,7 @@
 use crate::{Clock, Result, CAPACITY, MAX_SYMBOLS};
 pub mod handoff;
 mod spot_dns;
+mod okx_recovery;
 mod spot_depth;
 mod perpetual_depth;
 pub use spot_dns::routable;
@@ -389,8 +390,9 @@ pub struct Control {
     spot_ingress: Option<Arc<Mutex<Option<Arc<SpotIngress>>>>>,
     spot_decode_failures: Option<Arc<AtomicU64>>,
     binance_diagnostics: Option<Arc<BinanceDiagnostics>>,
+    okx_recovery: Arc<okx_recovery::Recovery>,
 }
-impl Default for Control {fn default()->Self{Self{wake:WakeSignal::default(),physical:Arc::new(Mutex::new(BTreeMap::new())),promotion:Arc::new(Mutex::new(None)),origin:Instant::now(),fixture_wall:Arc::new(AtomicI64::new(0)),failure:Arc::new(Mutex::new(None)),failure_accounting:Arc::new(Mutex::new(None)),handoff:None,failure_progress:Arc::new(Mutex::new(None)),spot_ingress:None,spot_decode_failures:None,binance_diagnostics:None}}}
+impl Default for Control {fn default()->Self{Self{wake:WakeSignal::default(),physical:Arc::new(Mutex::new(BTreeMap::new())),promotion:Arc::new(Mutex::new(None)),origin:Instant::now(),fixture_wall:Arc::new(AtomicI64::new(0)),failure:Arc::new(Mutex::new(None)),failure_accounting:Arc::new(Mutex::new(None)),handoff:None,failure_progress:Arc::new(Mutex::new(None)),spot_ingress:None,spot_decode_failures:None,binance_diagnostics:None,okx_recovery:Arc::default()}}}
 impl Control {pub fn clock(&self)->Clock {let mut c=clock(self.origin);let wall=self.fixture_wall.load(Ordering::Acquire);if wall!=0{c.wall_ms=wall+c.monotonic_ms;}c}}
 impl Control {
     fn spot_ingress_generation(&self, token: &str, generation: u64) -> Option<Arc<SpotIngress>> {
@@ -1306,6 +1308,7 @@ impl Runtime {
         let spot_observer = self.control.spot_ingress.as_ref().filter(|_| spot && venue.is_none()).cloned();
         let spot_decode_failures = self.control.spot_decode_failures.as_ref().filter(|_| spot && venue.is_none()).cloned();
         let depth = venue.is_none() && if spot { self.lifecycle.spot_depth } else { self.lifecycle.perpetual_depth };
+        let okx = (venue == Some(SpotVenue::Okx) && symbols.len() > 1).then(|| self.control.okx_recovery.clone());
         let dns_route = self.worker_route(&endpoint, spot, venue);
         let mut endpoint = endpoint;
         if depth {
@@ -1386,6 +1389,7 @@ impl Runtime {
                     let mut ack=false;let mut before_ack=Vec::new();
                     // Only individually ACKed native quotes enter this buffer.
                     // Replaced or unqualified captures never enter ingress accounting.
+                    let mut stale = okx_recovery::Streak::default();
                     let mut before_venue_ack: Vec<(SpotQuote, Clock)> = Vec::new();
                     let offer_venue_quote = |quote, clock, batch_has_more| {
                         ingress.offer(&sender, &failure, &wake, Event::VenueQuote {
@@ -1423,11 +1427,14 @@ impl Runtime {
                                             }
                                             continue;
                                         }
+                                        let reconnect = okx.as_ref().is_some_and(|policy|
+                                            policy.observe(&mut stale, &quotes, origin.elapsed().as_millis() as u64));
                                         exit.canceled_post_ack = offer_venue_batch(quotes, &received,
                                             |quote, has_more| offer_venue_quote(quote, clock, venue == Some(SpotVenue::Okx) && has_more))?;
                                         if exit.canceled_post_ack != 0 {
                                             return Ok(());
                                         }
+                                        if reconnect { return Err("sustained stale OKX ticker stream".into()); }
                                         continue;
                                     }
                                 }
